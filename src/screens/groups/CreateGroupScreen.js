@@ -14,6 +14,10 @@ const { useNetwork } = require('../../context/NetworkContext');
 const ScreenShell = require('../../components/ScreenShell');
 const { createGroup } = require('../../services/groupService');
 const { upsertGroup, setGroupMembers } = require('../../redux/slices/groupsSlice');
+const {
+  normalizeGroupForRedux,
+  normalizeMemberForRedux,
+} = require('../shared/groupHelpers');
 
 function CreateGroupScreen({ navigation }) {
   const { colors, spacing, typography } = useTheme();
@@ -56,8 +60,13 @@ function CreateGroupScreen({ navigation }) {
         creatorDisplayName,
       });
 
-      dispatch(upsertGroup(group));
-      dispatch(setGroupMembers({ groupId: group.id, members: [adminMember] }));
+      dispatch(upsertGroup(normalizeGroupForRedux(group)));
+      dispatch(
+        setGroupMembers({
+          groupId: group.id,
+          members: [normalizeMemberForRedux(adminMember)],
+        })
+      );
       navigation.replace('GroupDetail', { groupId: group.id });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));

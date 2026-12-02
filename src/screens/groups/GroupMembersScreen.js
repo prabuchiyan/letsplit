@@ -28,7 +28,11 @@ const {
   revokeGroupInvite,
 } = require('../../services/inviteService');
 const { removeGroup, setGroupMembers } = require('../../redux/slices/groupsSlice');
-const { findMemberForUid, isGroupAdminForUid } = require('../shared/groupHelpers');
+const {
+  findMemberForUid,
+  isGroupAdminForUid,
+  normalizeMemberForRedux,
+} = require('../shared/groupHelpers');
 
 function GroupMembersScreen({ navigation, route }) {
   const { groupId } = route?.params || {};
@@ -140,7 +144,11 @@ function GroupMembersScreen({ navigation, route }) {
         displayName: trimmed,
         adminUid: user.uid,
       });
-      const deduped = [...members.filter((m) => m.id !== newMember.id), newMember];
+      const normalizedMember = normalizeMemberForRedux(newMember);
+      const deduped = [
+        ...members.filter((m) => m.id !== normalizedMember.id),
+        normalizedMember,
+      ];
       dispatch(setGroupMembers({ groupId, members: deduped }));
       setGuestName('');
       setInfoMsg(`Added guest "${trimmed}".`);

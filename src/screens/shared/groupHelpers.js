@@ -1,5 +1,35 @@
 const { calculateGroupBalances } = require('../../calculations/balanceEngine');
-const { findExpenseRemovedMemberRefs } = require('../../services/expenseService');
+const {
+  findExpenseRemovedMemberRefs,
+  normalizeTimestampValue,
+} = require('../../services/expenseService');
+
+function normalizeGroupForRedux(group, fallbackIso = new Date().toISOString()) {
+  if (!group || typeof group !== 'object') {
+    return group;
+  }
+  return {
+    ...group,
+    memberUserIds: Array.isArray(group.memberUserIds) ? [...group.memberUserIds] : [],
+    adminUserIds: Array.isArray(group.adminUserIds) ? [...group.adminUserIds] : [],
+    removedMemberIds: Array.isArray(group.removedMemberIds) ? [...group.removedMemberIds] : [],
+    createdAt: normalizeTimestampValue(group.createdAt) || fallbackIso,
+    updatedAt: normalizeTimestampValue(group.updatedAt) || fallbackIso,
+  };
+}
+
+function normalizeMemberForRedux(member, fallbackIso = new Date().toISOString()) {
+  if (!member || typeof member !== 'object') {
+    return member;
+  }
+  return {
+    ...member,
+    joinedAt: normalizeTimestampValue(member.joinedAt) || fallbackIso,
+    claimedAt:
+      member.claimedAt == null ? null : normalizeTimestampValue(member.claimedAt),
+    updatedAt: normalizeTimestampValue(member.updatedAt) || fallbackIso,
+  };
+}
 
 const EXPENSE_CATEGORIES = [
   'Food',
@@ -199,6 +229,8 @@ function computeUserDashboardStats({
 module.exports = {
   EXPENSE_CATEGORIES,
   FILTER_CATEGORIES,
+  normalizeGroupForRedux,
+  normalizeMemberForRedux,
   buildMembersById,
   findMemberForUid,
   isGroupAdminForUid,

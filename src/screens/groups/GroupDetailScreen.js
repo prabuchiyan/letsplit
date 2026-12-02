@@ -68,6 +68,9 @@ function GroupDetailScreen({ navigation, route }) {
 
   const queryCategory = selectedCategory === 'All' ? null : selectedCategory;
 
+  const reduxExpensesRef = React.useRef(reduxExpenses);
+  reduxExpensesRef.current = reduxExpenses;
+
   const loadFromCacheOrFallback = React.useCallback(
     (limitToLoad) => {
       if (!groupId) {
@@ -87,7 +90,7 @@ function GroupDetailScreen({ navigation, route }) {
         setPagedExpenses(rows.slice(0, limitToLoad));
       } catch (_err) {
         const filtered = sortByDateDesc(
-          reduxExpenses.filter(
+          reduxExpensesRef.current.filter(
             (e) =>
               e &&
               e.deletedAt == null &&
@@ -99,19 +102,21 @@ function GroupDetailScreen({ navigation, route }) {
         setPagedExpenses(filtered.slice(0, limitToLoad));
       }
     },
-    [groupId, queryCategory, reduxExpenses]
+    [groupId, queryCategory]
   );
 
   const loadedCountRef = React.useRef(PAGE_SIZE);
+  const prevLoaderRef = React.useRef(null);
 
   React.useEffect(() => {
-    loadedCountRef.current = PAGE_SIZE;
-    loadFromCacheOrFallback(PAGE_SIZE);
-  }, [groupId, queryCategory, loadFromCacheOrFallback]);
-
-  React.useEffect(() => {
-    loadFromCacheOrFallback(Math.max(loadedCountRef.current, PAGE_SIZE));
-  }, [reduxExpenses, loadFromCacheOrFallback]);
+    if (prevLoaderRef.current !== loadFromCacheOrFallback) {
+      prevLoaderRef.current = loadFromCacheOrFallback;
+      loadedCountRef.current = PAGE_SIZE;
+      loadFromCacheOrFallback(PAGE_SIZE);
+    } else {
+      loadFromCacheOrFallback(Math.max(loadedCountRef.current, PAGE_SIZE));
+    }
+  }, [loadFromCacheOrFallback, reduxExpenses]);
 
   const handleLoadMore = React.useCallback(() => {
     if (!groupId) return;

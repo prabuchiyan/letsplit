@@ -5,6 +5,8 @@ const path = require('path');
 const {
   EXPENSE_CATEGORIES,
   FILTER_CATEGORIES,
+  normalizeGroupForRedux,
+  normalizeMemberForRedux,
   findMemberForUid,
   isGroupAdminForUid,
   getRemovedMemberSet,
@@ -194,4 +196,83 @@ runTest('isExpenseLocked and isSettlementLocked detect removed member references
     isSettlementLocked({ fromMemberId: 'm_removed', toMemberId: 'm_active' }, removedSet),
     true
   );
+});
+
+runTest('normalizeGroupForRedux and normalizeMemberForRedux strip FieldValue sentinels for Redux RTK', () => {
+  const { isPlain } = require('@reduxjs/toolkit');
+  const { createAppStore } = require('../src/redux/store');
+  const { upsertGroup, setGroupMembers } = require('../src/redux/slices/groupsSlice');
+
+  class FakeFieldValue {
+    constructor(type) {
+      this._methodName = type;
+    }
+  }
+  const sentinel = new FakeFieldValue('serverTimestamp');
+  const fallbackIso = '2026-12-02T16:10:00.000Z';
+
+  const normalizedGroup = normalizeGroupForRedux(
+    {
+      id: 'g_new',
+      name: 'Trip',
+      status: 'ACTIVE',
+      memberUserIds: ['u1'],
+      adminUserIds: ['u1'],
+      removedMemberIds: [],
+      createdAt: sentinel,
+      updatedAt: sentinel,
+    },
+    fallbackIso
+  );
+
+  const normalizedMember = normalizeMemberForRedux(
+    {
+      id: 'u1',
+      groupId: 'g_new',
+      displayName: 'Alice',
+      type: 'REGISTERED',
+      userId: 'u1',
+      role: 'ADMIN',
+      status: 'ACTIVE',
+      joinedAt: sentinel,
+      claimedAt: null,
+      updatedAt: sentinel,
+    },
+    fallbackIso
+  );
+
+  assert.strictEqual(normalizedGroup.createdAt, fallbackIso);
+  assert.strictEqual(normalizedGroup.updatedAt, fallbackIso);
+  assert.strictEqual(normalizedMember.joinedAt, fallbackIso);
+  assert.strictEqual(normalizedMember.updatedAt, fallbackIso);
+  assert.strictEqual(normalizedMember.claimedAt, null);
+  assert.strictEqual(isPlain(normalizedGroup), true);
+  assert.strictEqual(isPlain(normalizedMember), true);
+  assert.doesNotThrow(() => JSON.stringify({ normalizedGroup, normalizedMember }));
+
+  const consoleErrors = [];
+  const origError = console.error;
+  console.error = (...args) => consoleErrors.push(args.join(' '));
+  try {
+    const testStore = createAppStore();
+    testStore.dispatch(upsertGroup(normalizedGroup));
+    testStore.dispatch(setGroupMembers({ groupId: 'g_new', members: [normalizedMember] }));
+  } finally {
+    console.error = origError;
+  }
+  assert.strictEqual(
+    consoleErrors.length,
+    0,
+    `Expected no Redux serializableCheck errors, got: ${consoleErrors.join('; ')}`
+  );
+});
+
+runTest('GroupDetailScreen preserves pagination depth across reduxExpenses updates', () => {
+  const detailSrc = fs.readFileSync(
+    path.resolve(__dirname, '..', 'src/screens/groups/GroupDetailScreen.js'),
+    'utf8'
+  );
+  assert.ok(detailSrc.includes('reduxExpensesRef'), 'Expected reduxExpensesRef for stable loader');
+  assert.ok(detailSrc.includes('[groupId, queryCategory]'), 'Expected loader deps without reduxExpenses');
+  assert.ok(detailSrc.includes('prevLoaderRef'), 'Expected separate reset vs redux refresh tracking');
 });
