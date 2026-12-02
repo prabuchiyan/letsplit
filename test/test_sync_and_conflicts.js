@@ -546,8 +546,15 @@ function createMockFirestore() {
   function compareCursorValues(docVal, op, targetVal) {
     const toComparable = (v) => {
       if (v === null || v === undefined) return v;
-      if (typeof v === 'object' && typeof v.toMillis === 'function') return v.toMillis();
-      if (typeof v === 'string' && !Number.isNaN(Date.parse(v))) return Date.parse(v);
+      if (typeof v === 'object' && typeof v.seconds === 'number') {
+        return BigInt(v.seconds) * 1000000000n + BigInt(v.nanoseconds || 0);
+      }
+      if (typeof v === 'object' && typeof v.toMillis === 'function') {
+        return BigInt(v.toMillis()) * 1000000n;
+      }
+      if (typeof v === 'string' && !Number.isNaN(Date.parse(v))) {
+        return BigInt(Date.parse(v)) * 1000000n;
+      }
       return v;
     };
     const left = toComparable(docVal);
@@ -1556,6 +1563,23 @@ async function main() {
       ValidationError
     );
 
+    // Missing group rejected with ValidationError
+    await assert.rejects(
+      () =>
+        settlementSvc.recordSettlement({
+          groupId: 'grp_missing',
+          currentUid: 'uid_bob',
+          isOnline: true,
+          payload: {
+            fromMemberId: 'uid_bob',
+            toMemberId: 'uid_alice',
+            amountPaise: 50000,
+            settlementDate: '2026-12-02',
+          },
+        }),
+      (err) => err instanceof ValidationError && /Group not found/i.test(err.message)
+    );
+
     // Valid settlement
     const recorded = await settlementSvc.recordSettlement({
       groupId: 'grp_1',
@@ -1729,7 +1753,7 @@ async function main() {
     unsub1();
     assert.strictEqual(stats().activeListenerCount, 0);
 
-    // Re-start sync: must issue incremental where('updatedAt', '>', lastSyncAt) queries
+    // Re-start sync: must issue incremental where('updatedAt', '>=', Timestamp.fromDate(...)) queries
     const logLenBefore = stats().queriedConstraintsLog.length;
     store.expenses.set('grp_1/exp_cloud_1', {
       ...store.expenses.get('grp_1/exp_cloud_1'),
@@ -1748,11 +1772,17 @@ async function main() {
     const newQueries = stats().queriedConstraintsLog.slice(logLenBefore);
     const expQuery = newQueries.find((q) => q.path === 'groups/grp_1/expenses');
     assert.ok(expQuery);
+    const expWhere = expQuery.constraints.find(
+      (c) => c.type === 'where' && c.field === 'updatedAt' && c.op === '>='
+    );
     assert.ok(
-      expQuery.constraints.some(
-        (c) => c.type === 'where' && c.field === 'updatedAt' && c.op === '>'
-      ),
-      'Second sync session must query expenses incrementally with updatedAt > lastExpensesSyncAt'
+      expWhere,
+      'Second sync session must query expenses incrementally with updatedAt >= Timestamp cursor'
+    );
+    assert.strictEqual(
+      typeof expWhere.value.toMillis,
+      'function',
+      'Delta sync cursor must use Timestamp.fromDate(...)'
     );
 
     // Soft-deleted cloud expense removed from active Redux list while local PENDING stays intact!
@@ -1992,11 +2022,12 @@ async function main() {
     const { store, firestoreClient } = createMockFirestore();
     seedActiveGroup(store, 'grp_1');
 
-    // Online create via default export WITHOUT dbClient (must not crash on expo-sqlite in Node)
+    // Online create via default export with dbClient: null (must skip expo-sqlite cleanly without warning)
     const onlineNoDb = await createExpense({
       groupId: 'grp_1',
       currentUid: 'uid_alice',
       isOnline: true,
+      dbClient: null,
       firestoreClient,
       payload: {
         id: '99999999-9999-4999-8999-999999999999',
@@ -2017,6 +2048,7 @@ async function main() {
       updates: { description: 'Inferred Admin Update' },
       expectedVersion: 1,
       currentUid: 'uid_alice',
+      dbClient: null,
       firestoreClient,
     });
     assert.strictEqual(adminInferredUpdate.version, 2);
@@ -2034,25 +2066,28 @@ async function main() {
           },
           expectedVersion: 2,
           currentUid: 'uid_alice',
+          dbClient: null,
           firestoreClient,
         }),
       LockedRecordError
     );
 
-    // Soft-delete via default export without dbClient
+    // Soft-delete via default export with dbClient: null
     const softDeleted = await softDeleteExpense({
       groupId: 'grp_1',
       expenseId: '99999999-9999-4999-8999-999999999999',
       expectedVersion: 2,
       currentUid: 'uid_alice',
+      dbClient: null,
       firestoreClient,
     });
     assert.strictEqual(softDeleted.version, 3);
 
-    // Default settlement exports without dbClient
+    // Default settlement exports with dbClient: null
     const st = await recordSettlement({
       groupId: 'grp_1',
       currentUid: 'uid_bob',
+      dbClient: null,
       firestoreClient,
       fromMemberId: 'uid_bob',
       toMemberId: 'uid_alice',
@@ -2064,6 +2099,7 @@ async function main() {
       settlementId: st.id,
       expectedVersion: 1,
       currentUid: 'uid_bob',
+      dbClient: null,
       firestoreClient,
     });
     assert.strictEqual(stDel.version, 2);
@@ -2119,6 +2155,130 @@ async function main() {
     assert.strictEqual(reduxStore.getState().sync.status, 'ERROR');
     assert.strictEqual(reduxStore.getState().sync.lastError, 'Simulated snapshot failure');
     unsubErr();
+  });
+
+  await runTest('startGroupDeltaSync uses Timestamp.fromDate(>=) cursor and captures concurrent updates sharing the exact lastSyncAt millisecond', async () => {
+    const db = createInMemorySqliteDb();
+    initDatabase(db);
+    const cache = cacheRepository(db);
+    const { store, firestoreClient, stats } = createMockFirestore();
+    seedActiveGroup(store, 'grp_ts');
+
+    const baseSeconds = Math.floor(Date.UTC(2026, 11, 2, 14, 0, 0) / 1000);
+    const makeTs = (seconds, nanoseconds) => ({
+      seconds,
+      nanoseconds,
+      toMillis: () => seconds * 1000 + Math.floor(nanoseconds / 1e6),
+      toDate: () => new Date(seconds * 1000 + Math.floor(nanoseconds / 1e6)),
+    });
+
+    // Initial cloud expense & settlement using Timestamp objects with sub-ms nanoseconds
+    store.expenses.set('grp_ts/exp_ts_1', {
+      id: 'exp_ts_1',
+      groupId: 'grp_ts',
+      description: 'Lunch Timestamp 1',
+      amountPaise: 10000,
+      paidByMemberId: 'uid_alice',
+      splitType: 'EQUAL',
+      participantMemberIds: ['uid_alice', 'uid_bob'],
+      splits: { uid_alice: 5000, uid_bob: 5000 },
+      expenseDate: '2026-12-02',
+      createdByUid: 'uid_alice',
+      updatedByUid: 'uid_alice',
+      version: 1,
+      createdAt: makeTs(baseSeconds, 500900000),
+      updatedAt: makeTs(baseSeconds, 500900000),
+      deletedAt: null,
+    });
+    store.settlements.set('grp_ts/set_ts_1', {
+      id: 'set_ts_1',
+      groupId: 'grp_ts',
+      fromMemberId: 'uid_bob',
+      toMemberId: 'uid_alice',
+      amountPaise: 4000,
+      settlementDate: '2026-12-02',
+      createdByUid: 'uid_bob',
+      updatedByUid: 'uid_bob',
+      version: 1,
+      createdAt: makeTs(baseSeconds, 750400000),
+      updatedAt: makeTs(baseSeconds, 750400000),
+      deletedAt: null,
+    });
+
+    const reduxStore = createAppStore();
+    const unsub1 = startGroupDeltaSync({
+      uid: 'uid_alice',
+      dbClient: db,
+      dispatch: reduxStore.dispatch,
+      firestoreClient,
+    });
+    unsub1();
+
+    const meta = cache.getSyncMeta('grp_ts');
+    assert.strictEqual(meta.lastExpensesSyncAt, new Date(baseSeconds * 1000 + 500).toISOString());
+    assert.strictEqual(meta.lastSettlementsSyncAt, new Date(baseSeconds * 1000 + 750).toISOString());
+
+    // Add a concurrent expense & settlement sharing the EXACT same millisecond as lastSyncAt
+    // (even with lower sub-ms nanoseconds for exp_ts_2, plus exact same ms for set_ts_2)
+    store.expenses.set('grp_ts/exp_ts_2', {
+      id: 'exp_ts_2',
+      groupId: 'grp_ts',
+      description: 'Same-Millisecond Concurrent Expense',
+      amountPaise: 6000,
+      paidByMemberId: 'uid_bob',
+      splitType: 'EQUAL',
+      participantMemberIds: ['uid_alice', 'uid_bob'],
+      splits: { uid_alice: 3000, uid_bob: 3000 },
+      expenseDate: '2026-12-02',
+      createdByUid: 'uid_bob',
+      updatedByUid: 'uid_bob',
+      version: 1,
+      createdAt: makeTs(baseSeconds, 500100000),
+      updatedAt: makeTs(baseSeconds, 500100000),
+      deletedAt: null,
+    });
+    store.settlements.set('grp_ts/set_ts_2', {
+      id: 'set_ts_2',
+      groupId: 'grp_ts',
+      fromMemberId: 'uid_bob',
+      toMemberId: 'uid_alice',
+      amountPaise: 2000,
+      settlementDate: '2026-12-02',
+      createdByUid: 'uid_bob',
+      updatedByUid: 'uid_bob',
+      version: 1,
+      createdAt: makeTs(baseSeconds, 750000000),
+      updatedAt: makeTs(baseSeconds, 750000000),
+      deletedAt: null,
+    });
+
+    const logStart = stats().queriedConstraintsLog.length;
+    const unsub2 = startGroupDeltaSync({
+      uid: 'uid_alice',
+      dbClient: db,
+      dispatch: reduxStore.dispatch,
+      firestoreClient,
+    });
+
+    const queries = stats().queriedConstraintsLog.slice(logStart);
+    const expQ = queries.find((q) => q.path === 'groups/grp_ts/expenses');
+    const setQ = queries.find((q) => q.path === 'groups/grp_ts/settlements');
+    const expConstraint = expQ.constraints.find((c) => c.type === 'where' && c.field === 'updatedAt');
+    const setConstraint = setQ.constraints.find((c) => c.type === 'where' && c.field === 'updatedAt');
+
+    assert.strictEqual(expConstraint.op, '>=');
+    assert.strictEqual(setConstraint.op, '>=');
+    assert.strictEqual(expConstraint.value.toMillis(), baseSeconds * 1000 + 500);
+    assert.strictEqual(setConstraint.value.toMillis(), baseSeconds * 1000 + 750);
+
+    // Both same-millisecond concurrent records must be captured in SQLite and Redux!
+    const syncedExpenseIds = cache.getAllActiveExpenses('grp_ts').map((e) => e.id).sort();
+    const syncedSettlementIds = cache.getAllActiveSettlements('grp_ts').map((s) => s.id).sort();
+    assert.deepStrictEqual(syncedExpenseIds, ['exp_ts_1', 'exp_ts_2']);
+    assert.deepStrictEqual(syncedSettlementIds, ['set_ts_1', 'set_ts_2']);
+    assert.strictEqual(reduxStore.getState().ledger.expensesByGroupId.grp_ts.length, 2);
+    assert.strictEqual(reduxStore.getState().ledger.settlementsByGroupId.grp_ts.length, 2);
+    unsub2();
   });
 
   console.log('\nAll sync, conflict, settlement, and export tests passed!');

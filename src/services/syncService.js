@@ -380,17 +380,11 @@ function createSyncService(deps = {}) {
       throw new Error('Firestore onSnapshot is required.');
     }
 
-    const fsClient = firestoreClient || deps.firestoreClient;
-    const useTimestampCursor =
-      deps.useTimestampCursor !== undefined
-        ? Boolean(deps.useTimestampCursor)
-        : deps.onSnapshot === undefined && !(fsClient && fsClient.onSnapshot);
-
     let isUnsubscribed = false;
     const groupSubscriptions = new Map();
 
     function buildUpdatedAtCursor(isoCursor) {
-      if (useTimestampCursor && fb.Timestamp && typeof fb.Timestamp.fromDate === 'function') {
+      if (fb.Timestamp && typeof fb.Timestamp.fromDate === 'function') {
         const ms = toEpochMs(isoCursor);
         if (Number.isFinite(ms)) {
           return fb.Timestamp.fromDate(new Date(ms));
@@ -467,7 +461,7 @@ function createSyncService(deps = {}) {
         meta && meta.lastExpensesSyncAt
           ? fb.query(
               expensesCol,
-              fb.where('updatedAt', '>', buildUpdatedAtCursor(meta.lastExpensesSyncAt))
+              fb.where('updatedAt', '>=', buildUpdatedAtCursor(meta.lastExpensesSyncAt))
             )
           : expensesCol;
 
@@ -509,7 +503,7 @@ function createSyncService(deps = {}) {
         meta && meta.lastSettlementsSyncAt
           ? fb.query(
               settlementsCol,
-              fb.where('updatedAt', '>', buildUpdatedAtCursor(meta.lastSettlementsSyncAt))
+              fb.where('updatedAt', '>=', buildUpdatedAtCursor(meta.lastSettlementsSyncAt))
             )
           : settlementsCol;
 

@@ -130,28 +130,30 @@ function createSettlementService(deps = {}) {
       const groupSnap = await transaction.get(groupRef);
       const existingSnap = await transaction.get(settlementRef);
 
-      if (groupSnap && typeof groupSnap.exists === 'function' && groupSnap.exists()) {
-        const groupData = groupSnap.data ? groupSnap.data() : {};
-        if (groupData.status !== 'ACTIVE') {
-          throw new ValidationError('Cannot record settlement in an archived group');
-        }
-        if (Array.isArray(groupData.memberUserIds) && !groupData.memberUserIds.includes(uid)) {
-          throw new PermissionError('Only active group members can record settlements');
-        }
-        const cloudRemovedSet = collectRemovedMemberSet(
-          groupRemovedMemberIds,
-          input.groupRemovedMemberIds,
-          groupData.removedMemberIds
+      if (!groupSnap || typeof groupSnap.exists !== 'function' || !groupSnap.exists()) {
+        throw new ValidationError(`Group not found: ${gid}`);
+      }
+
+      const groupData = groupSnap.data ? groupSnap.data() : {};
+      if (groupData.status !== 'ACTIVE') {
+        throw new ValidationError('Cannot record settlement in an archived group');
+      }
+      if (Array.isArray(groupData.memberUserIds) && !groupData.memberUserIds.includes(uid)) {
+        throw new PermissionError('Only active group members can record settlements');
+      }
+      const cloudRemovedSet = collectRemovedMemberSet(
+        groupRemovedMemberIds,
+        input.groupRemovedMemberIds,
+        groupData.removedMemberIds
+      );
+      const cloudRefs = findSettlementRemovedMemberRefs(
+        { fromMemberId, toMemberId },
+        cloudRemovedSet
+      );
+      if (cloudRefs.length > 0) {
+        throw new ValidationError(
+          `Cannot record settlement referencing removed member(s): ${cloudRefs.join(', ')}`
         );
-        const cloudRefs = findSettlementRemovedMemberRefs(
-          { fromMemberId, toMemberId },
-          cloudRemovedSet
-        );
-        if (cloudRefs.length > 0) {
-          throw new ValidationError(
-            `Cannot record settlement referencing removed member(s): ${cloudRefs.join(', ')}`
-          );
-        }
       }
 
       if (existingSnap && typeof existingSnap.exists === 'function' && existingSnap.exists()) {

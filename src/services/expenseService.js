@@ -204,8 +204,12 @@ function resolveOptionalCacheRepo(deps = {}, overrideCacheRepo, overrideDbClient
   if (deps.cacheRepo) return deps.cacheRepo;
 
   const effectiveDb = overrideDbClient !== undefined ? overrideDbClient : deps.dbClient;
+  if (effectiveDb === null) {
+    return null;
+  }
+
   const createCache = deps.createCacheRepository || cacheRepository;
-  if (effectiveDb !== undefined && effectiveDb !== null) {
+  if (effectiveDb !== undefined) {
     return createCache(effectiveDb);
   }
   if (expoSqliteUnavailableInNode && !deps.createCacheRepository) {
