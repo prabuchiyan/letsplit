@@ -47,15 +47,17 @@ function isFirebaseConfigured(config = getFirebaseConfig()) {
  * Lazily initialize and return Firebase { app, auth, db } clients.
  * Returns { app: null, auth: null, db: null } when Firebase env keys are missing,
  * ensuring pure Node unit tests can require this module without a .env file.
+ * @param {object} [deps] Optional module overrides for unit testing.
  * @returns {{ app: object | null, auth: object | null, db: object | null }}
  */
-function getFirebaseClients() {
+function getFirebaseClients(deps) {
   const config = getFirebaseConfig();
   if (!isFirebaseConfigured(config)) {
     return { app: null, auth: null, db: null };
   }
 
-  const { initializeApp, getApps, getApp } = require('firebase/app');
+  const { initializeApp, getApps, getApp } =
+    (deps && deps.firebaseApp) || require('firebase/app');
   if (cachedClients && getApps().length > 0) {
     return cachedClients;
   }
@@ -64,12 +66,12 @@ function getFirebaseClients() {
     initializeAuth,
     getAuth,
     getReactNativePersistence,
-  } = require('firebase/auth');
+  } = (deps && deps.firebaseAuth) || require('firebase/auth');
   const {
     initializeFirestore,
     getFirestore,
     memoryLocalCache,
-  } = require('firebase/firestore');
+  } = (deps && deps.firebaseFirestore) || require('firebase/firestore');
 
   const app = getApps().length === 0 ? initializeApp(config) : getApp();
 
@@ -77,7 +79,9 @@ function getFirebaseClients() {
   try {
     let authOptions;
     if (typeof getReactNativePersistence === 'function') {
-      const AsyncStorageModule = require('@react-native-async-storage/async-storage');
+      const AsyncStorageModule =
+        (deps && deps.asyncStorage) ||
+        require('@react-native-async-storage/async-storage');
       const AsyncStorage = AsyncStorageModule.default || AsyncStorageModule;
       authOptions = { persistence: getReactNativePersistence(AsyncStorage) };
     }

@@ -3,6 +3,21 @@ const React = require('react');
 const DEFAULT_PROBE_URL = 'https://clients3.google.com/generate_204';
 const DEFAULT_TIMEOUT_MS = 4000;
 
+function interpretProbeOutcome(result) {
+  if (typeof result === 'boolean') {
+    return result;
+  }
+  if (result && typeof result === 'object') {
+    if (typeof result.status === 'number') {
+      return result.status >= 200 && result.status < 500;
+    }
+    if (typeof result.ok === 'boolean') {
+      return result.ok;
+    }
+  }
+  return Boolean(result);
+}
+
 async function defaultFetchProbe({ signal, url }) {
   if (typeof globalThis.fetch !== 'function') {
     return false;
@@ -12,22 +27,7 @@ async function defaultFetchProbe({ signal, url }) {
     cache: 'no-store',
     signal,
   });
-  return Boolean(response && (response.ok || response.status < 500));
-}
-
-function interpretProbeOutcome(result) {
-  if (typeof result === 'boolean') {
-    return result;
-  }
-  if (result && typeof result === 'object') {
-    if (typeof result.ok === 'boolean') {
-      return result.ok;
-    }
-    if (typeof result.status === 'number') {
-      return result.status < 500;
-    }
-  }
-  return Boolean(result);
+  return interpretProbeOutcome(response);
 }
 
 /**
@@ -191,16 +191,36 @@ function NetworkProvider({ children, probeFn, timeoutMs, probeUrl }) {
     };
   }, []);
 
+  const checkReachability = React.useCallback(
+    () => checkerRef.current.checkReachability(),
+    []
+  );
+  const reportNetworkFailure = React.useCallback(
+    () => checkerRef.current.reportNetworkFailure(),
+    []
+  );
+  const reportNetworkSuccess = React.useCallback(
+    () => checkerRef.current.reportNetworkSuccess(),
+    []
+  );
+
   const contextValue = React.useMemo(
     () => ({
       isOnline: networkState.isOnline,
       isChecking: networkState.isChecking,
       lastCheckedAt: networkState.lastCheckedAt,
-      checkReachability: () => checkerRef.current.checkReachability(),
-      reportNetworkFailure: () => checkerRef.current.reportNetworkFailure(),
-      reportNetworkSuccess: () => checkerRef.current.reportNetworkSuccess(),
+      checkReachability,
+      reportNetworkFailure,
+      reportNetworkSuccess,
     }),
-    [networkState.isOnline, networkState.isChecking, networkState.lastCheckedAt]
+    [
+      networkState.isOnline,
+      networkState.isChecking,
+      networkState.lastCheckedAt,
+      checkReachability,
+      reportNetworkFailure,
+      reportNetworkSuccess,
+    ]
   );
 
   return React.createElement(
@@ -217,6 +237,8 @@ function useNetwork() {
 module.exports = {
   DEFAULT_PROBE_URL,
   DEFAULT_TIMEOUT_MS,
+  defaultFetchProbe,
+  interpretProbeOutcome,
   createReachabilityChecker,
   NetworkContext,
   NetworkProvider,

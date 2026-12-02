@@ -1,6 +1,8 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const React = require('react');
+const { deleteApp } = require('firebase/app');
 
 const { initDatabase, clearAllLocalData } = require('../src/database/init');
 const { queueRepository } = require('../src/database/queueRepository');
@@ -9,6 +11,7 @@ const { DARK_THEME, SPACING, TYPOGRAPHY } = require('../src/theme/tokens');
 const {
   getFirebaseClients,
   isFirebaseConfigured,
+  resetFirebaseClients,
 } = require('../src/services/firebase');
 const {
   UnsyncedDataError,
@@ -20,6 +23,8 @@ const {
   ThemeContext,
 } = require('../src/context/ThemeContext');
 const {
+  defaultFetchProbe,
+  interpretProbeOutcome,
   createReachabilityChecker,
   NetworkProvider,
   useNetwork,
@@ -312,7 +317,7 @@ async function runTest(name, fn) {
 }
 
 async function main() {
-  await runTest('firebase.js does not throw when env vars are absent and reports unconfigured', () => {
+  await runTest('firebase.js does not throw when env vars are absent and initializes lazily when configured', async () => {
     const prevEnv = {
       apiKey: process.env.EXPO_PUBLIC_FIREBASE_API_KEY,
       projectId: process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID,
@@ -321,17 +326,107 @@ async function main() {
     delete process.env.EXPO_PUBLIC_FIREBASE_API_KEY;
     delete process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID;
     delete process.env.EXPO_PUBLIC_FIREBASE_APP_ID;
+    resetFirebaseClients();
 
     try {
       assert.strictEqual(isFirebaseConfigured(), false);
-      const clients = getFirebaseClients();
-      assert.deepStrictEqual(clients, { app: null, auth: null, db: null });
+      assert.deepStrictEqual(getFirebaseClients(), { app: null, auth: null, db: null });
 
       process.env.EXPO_PUBLIC_FIREBASE_API_KEY = 'test-key';
       process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID = 'test-project';
       process.env.EXPO_PUBLIC_FIREBASE_APP_ID = '1:123:web:abc';
       assert.strictEqual(isFirebaseConfigured(), true);
+
+      // Stubbed initialization checks getApps guard, persistence, memoryLocalCache, caching, and auth fallback
+      let apps = [];
+      let initAppCalls = 0;
+      let initAuthCalls = 0;
+      let getAuthCalls = 0;
+      let initFirestoreCalls = 0;
+      let persistenceStorageReceived = null;
+      let firestoreCacheArg = null;
+      const fakeAsyncStorage = { getItem: async () => null };
+      const fakeApp = { name: '[DEFAULT]' };
+      const fakeAuth = { name: 'auth' };
+      const fakeDb = { name: 'db' };
+      let throwAlreadyInit = false;
+
+      const stubDeps = {
+        asyncStorage: { default: fakeAsyncStorage },
+        firebaseApp: {
+          getApps: () => apps,
+          getApp: () => apps[0],
+          initializeApp: (cfg) => {
+            initAppCalls += 1;
+            assert.strictEqual(cfg.apiKey, 'test-key');
+            apps = [fakeApp];
+            return fakeApp;
+          },
+        },
+        firebaseAuth: {
+          getReactNativePersistence: (storage) => {
+            persistenceStorageReceived = storage;
+            return { type: 'RN_PERSISTENCE', storage };
+          },
+          initializeAuth: (_app, options) => {
+            initAuthCalls += 1;
+            if (throwAlreadyInit) {
+              const err = new Error('Already initialized');
+              err.code = 'auth/already-initialized';
+              throw err;
+            }
+            assert.strictEqual(options.persistence.type, 'RN_PERSISTENCE');
+            return fakeAuth;
+          },
+          getAuth: () => {
+            getAuthCalls += 1;
+            return fakeAuth;
+          },
+        },
+        firebaseFirestore: {
+          memoryLocalCache: () => ({ type: 'MEMORY_LOCAL_CACHE' }),
+          initializeFirestore: (_app, options) => {
+            initFirestoreCalls += 1;
+            firestoreCacheArg = options.localCache;
+            return fakeDb;
+          },
+          getFirestore: () => fakeDb,
+        },
+      };
+
+      const first = getFirebaseClients(stubDeps);
+      assert.strictEqual(first.app, fakeApp);
+      assert.strictEqual(first.auth, fakeAuth);
+      assert.strictEqual(first.db, fakeDb);
+      assert.strictEqual(initAppCalls, 1);
+      assert.strictEqual(initAuthCalls, 1);
+      assert.strictEqual(initFirestoreCalls, 1);
+      assert.strictEqual(persistenceStorageReceived, fakeAsyncStorage);
+      assert.deepStrictEqual(firestoreCacheArg, { type: 'MEMORY_LOCAL_CACHE' });
+
+      // Second call returns cachedClients without re-initializing
+      const second = getFirebaseClients(stubDeps);
+      assert.strictEqual(second, first);
+      assert.strictEqual(initAppCalls, 1);
+
+      // resetFirebaseClients clears cache; existing app triggers getApp + auth/already-initialized -> getAuth fallback
+      resetFirebaseClients();
+      throwAlreadyInit = true;
+      const third = getFirebaseClients(stubDeps);
+      assert.strictEqual(third.app, fakeApp);
+      assert.strictEqual(third.auth, fakeAuth);
+      assert.strictEqual(initAppCalls, 1);
+      assert.strictEqual(getAuthCalls, 1);
+
+      // Also verify real Firebase SDK initialization with default getFirebaseClients()
+      resetFirebaseClients();
+      const realClients = getFirebaseClients();
+      assert.ok(realClients.app);
+      assert.ok(realClients.auth);
+      assert.ok(realClients.db);
+      await deleteApp(realClients.app);
     } finally {
+      resetFirebaseClients();
       if (prevEnv.apiKey !== undefined) process.env.EXPO_PUBLIC_FIREBASE_API_KEY = prevEnv.apiKey;
       else delete process.env.EXPO_PUBLIC_FIREBASE_API_KEY;
       if (prevEnv.projectId !== undefined) process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID = prevEnv.projectId;
@@ -557,6 +652,151 @@ async function main() {
 
     checker.reportNetworkFailure();
     assert.strictEqual(checker.getState().isOnline, false);
+  });
+
+  await runTest('defaultFetchProbe and interpretProbeOutcome handle status 0, 199, 204, 404, 500 consistently', async () => {
+    assert.strictEqual(interpretProbeOutcome({ status: 0, ok: false }), false);
+    assert.strictEqual(interpretProbeOutcome({ status: 0 }), false);
+    assert.strictEqual(interpretProbeOutcome({ status: 199, ok: false }), false);
+    assert.strictEqual(interpretProbeOutcome({ status: 204, ok: true }), true);
+    assert.strictEqual(interpretProbeOutcome({ status: 404, ok: false }), true);
+    assert.strictEqual(interpretProbeOutcome({ status: 500, ok: false }), false);
+    assert.strictEqual(interpretProbeOutcome({ ok: true }), true);
+    assert.strictEqual(interpretProbeOutcome({ ok: false }), false);
+    assert.strictEqual(interpretProbeOutcome(null), false);
+
+    const prevFetch = globalThis.fetch;
+    try {
+      let nextMockResponse = { status: 0, ok: false };
+      globalThis.fetch = async () => nextMockResponse;
+
+      assert.strictEqual(await defaultFetchProbe({ url: 'https://example.com' }), false);
+
+      nextMockResponse = { status: 204, ok: true };
+      assert.strictEqual(await defaultFetchProbe({ url: 'https://example.com' }), true);
+
+      nextMockResponse = { status: 404, ok: false };
+      assert.strictEqual(await defaultFetchProbe({ url: 'https://example.com' }), true);
+
+      nextMockResponse = { status: 500, ok: false };
+      assert.strictEqual(await defaultFetchProbe({ url: 'https://example.com' }), false);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  await runTest('NetworkProvider maintains stable callback identities across state transitions', async () => {
+    const dispatcherSlot = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED.ReactCurrentDispatcher;
+    const prevDispatcher = dispatcherSlot.current;
+
+    const hookStates = [];
+    const hookRefs = [];
+    const hookMemos = [];
+    const hookCallbacks = [];
+    const pendingEffects = [];
+    let stateIdx = 0;
+    let refIdx = 0;
+    let memoIdx = 0;
+    let cbIdx = 0;
+    let latestElement = null;
+
+    function depsChanged(prevDeps, nextDeps) {
+      if (!prevDeps || !nextDeps || prevDeps.length !== nextDeps.length) return true;
+      for (let i = 0; i < prevDeps.length; i += 1) {
+        if (!Object.is(prevDeps[i], nextDeps[i])) return true;
+      }
+      return false;
+    }
+
+    const hookDispatcher = {
+      useState(initial) {
+        const idx = stateIdx++;
+        if (!(idx in hookStates)) {
+          hookStates[idx] = typeof initial === 'function' ? initial() : initial;
+        }
+        const setState = (updater) => {
+          hookStates[idx] = typeof updater === 'function' ? updater(hookStates[idx]) : updater;
+        };
+        return [hookStates[idx], setState];
+      },
+      useRef(initial) {
+        const idx = refIdx++;
+        if (!(idx in hookRefs)) {
+          hookRefs[idx] = { current: initial };
+        }
+        return hookRefs[idx];
+      },
+      useMemo(factory, deps) {
+        const idx = memoIdx++;
+        const prev = hookMemos[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          hookMemos[idx] = { value: factory(), deps };
+        }
+        return hookMemos[idx].value;
+      },
+      useCallback(fn, deps) {
+        const idx = cbIdx++;
+        const prev = hookCallbacks[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          hookCallbacks[idx] = { fn, deps };
+        }
+        return hookCallbacks[idx].fn;
+      },
+      useEffect(effectFn) {
+        pendingEffects.push(effectFn);
+      },
+      useContext(ctx) {
+        return ctx._currentValue;
+      },
+    };
+
+    let probeOutcome = { status: 204, ok: true };
+    const renderProvider = () => {
+      stateIdx = 0;
+      refIdx = 0;
+      memoIdx = 0;
+      cbIdx = 0;
+      dispatcherSlot.current = hookDispatcher;
+      latestElement = NetworkProvider({
+        children: null,
+        probeFn: async () => probeOutcome,
+      });
+      return latestElement.props.value;
+    };
+
+    let cleanupEffect = null;
+    try {
+      const firstValue = renderProvider();
+      while (pendingEffects.length > 0) {
+        const effect = pendingEffects.shift();
+        const cleanup = effect();
+        if (typeof cleanup === 'function') cleanupEffect = cleanup;
+      }
+      await firstValue.checkReachability();
+      const afterProbeValue = renderProvider();
+
+      assert.strictEqual(afterProbeValue.isOnline, true);
+      assert.notStrictEqual(afterProbeValue.lastCheckedAt, null);
+      assert.strictEqual(afterProbeValue.checkReachability, firstValue.checkReachability);
+      assert.strictEqual(afterProbeValue.reportNetworkFailure, firstValue.reportNetworkFailure);
+      assert.strictEqual(afterProbeValue.reportNetworkSuccess, firstValue.reportNetworkSuccess);
+
+      afterProbeValue.reportNetworkFailure();
+      const afterFailureValue = renderProvider();
+      assert.strictEqual(afterFailureValue.isOnline, false);
+      assert.strictEqual(afterFailureValue.checkReachability, firstValue.checkReachability);
+      assert.strictEqual(afterFailureValue.reportNetworkFailure, firstValue.reportNetworkFailure);
+      assert.strictEqual(afterFailureValue.reportNetworkSuccess, firstValue.reportNetworkSuccess);
+
+      probeOutcome = { status: 0, ok: false };
+      await afterFailureValue.checkReachability();
+      const afterStatusZeroValue = renderProvider();
+      assert.strictEqual(afterStatusZeroValue.isOnline, false);
+      assert.strictEqual(afterStatusZeroValue.checkReachability, firstValue.checkReachability);
+    } finally {
+      if (cleanupEffect) cleanupEffect();
+      dispatcherSlot.current = prevDispatcher;
+    }
   });
 
   await runTest('ThemeContext exposes DARK_THEME, SPACING, and TYPOGRAPHY', async () => {
