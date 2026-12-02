@@ -1,0 +1,15 @@
+node_modules/
+.expo/
+.env
+*.jks
+*.keystore
+android/keystore.properties
+android/local.properties
+android/app/build/
+android/.gradle/
+.superpowers/
+web-build/
+dist/
+.DS_Store
+npm-debug.*
+yarn-error.*
