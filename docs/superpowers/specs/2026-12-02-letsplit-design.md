@@ -157,7 +157,7 @@ Every participant in a group—whether a registered user or an unregistered gues
 1. **`users/{uid}`**
    - `uid` (string), `displayName` (string), `email` (string), `createdAt` (Timestamp), `updatedAt` (Timestamp).
 2. **`groups/{groupId}`**
-   - `id` (UUID), `name` (string), `description` (string), `currency` (`"INR"`), `status` (`"ACTIVE" | "ARCHIVED"`), `createdByUid` (string), `memberUserIds` (`string[]` of active `REGISTERED` Firebase `uid`s), `removedMemberIds` (`string[]` of `memberId`s with `status == "REMOVED"`), `lastJoinInviteHash` (`string | null`), `createdAt` (Timestamp), `updatedAt` (Timestamp).
+   - `id` (UUID), `name` (string), `description` (string), `currency` (`"INR"`), `status` (`"ACTIVE" | "ARCHIVED"`), `createdByUid` (string), `memberUserIds` (`string[]` of active `REGISTERED` Firebase `uid`s), `adminUserIds` (`string[]` of active `ADMIN` Firebase `uid`s), `removedMemberIds` (`string[]` of `memberId`s with `status == "REMOVED"`), `lastJoinInviteHash` (`string | null`), `createdAt` (Timestamp), `updatedAt` (Timestamp).
    - **Archiving & Deletion (`Our Call`):**
      - `ARCHIVED` groups are strictly read-only in Firestore Rules (blocking new expenses, settlements, member edits, and invites); only an `ADMIN` may toggle `status` between `"ACTIVE"` and `"ARCHIVED"`. Archived groups are separated from active group counts/lists in UI, while any remaining unsettled balances inside archived groups still count toward Dashboard `You owe` / `Owed to you` totals until settled.
      - An `ADMIN` who is the sole remaining active `REGISTERED` member may delete a group only when all member balances are `₹0` (no unsettled debt).
@@ -183,7 +183,7 @@ Every participant in a group—whether a registered user or an unregistered gues
 - **`users/{uid}`:** Read/write restricted strictly to the owning user (`request.auth.uid == uid`); display names inside groups are read from `groups/{groupId}/members`.
 - **`groups/{groupId}`:**
   - Read: `request.auth.uid in resource.data.memberUserIds`.
-  - Create: authenticated user sets `createdByUid == request.auth.uid`, `memberUserIds == [request.auth.uid]`, `removedMemberIds == []`, `currency == 'INR'`, `status == 'ACTIVE'`, and atomically creates their own `ADMIN` doc in `members/{uid}`.
+  - Create: authenticated user sets `createdByUid == request.auth.uid`, `memberUserIds == [request.auth.uid]`, `adminUserIds == [request.auth.uid]`, `removedMemberIds == []`, `currency == 'INR'`, `status == 'ACTIVE'`, and atomically creates their own `ADMIN` doc in `members/{uid}`.
   - Update (settings/status/admin removal/voluntary leave): `isGroupAdmin(groupId)` (for settings, archiving/unarchiving, member removal, or role changes) OR voluntary self-leave by an active non-admin member removing only their own `uid` from `memberUserIds` and appending their own `memberId` to `removedMemberIds` while `getAfter(members/uid).data.status == 'REMOVED'`.
   - Update (joining via invite): group must be `ACTIVE`, `!(request.auth.uid in resource.data.memberUserIds)`, `memberUserIds` increases by exactly `[request.auth.uid]`, and `getAfter(/databases/$(database)/documents/invites/$(request.resource.data.lastJoinInviteHash))` proves the invite exists for `groupId`, `usedCount` incremented by 1 in the same batch, `lastRedeemedByUid == request.auth.uid`, not expired, not revoked.
   - Delete: `isGroupAdmin(groupId)` only when `resource.data.memberUserIds.size() <= 1` (sole active registered member).
