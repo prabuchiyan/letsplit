@@ -1,0 +1,197 @@
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+
+const {
+  EXPENSE_CATEGORIES,
+  FILTER_CATEGORIES,
+  findMemberForUid,
+  isGroupAdminForUid,
+  getRemovedMemberSet,
+  isExpenseLocked,
+  isSettlementLocked,
+  computeUserDashboardStats,
+} = require('../src/screens/shared/groupHelpers');
+
+function runTest(name, fn) {
+  try {
+    fn();
+    console.log(`PASS: ${name}`);
+  } catch (err) {
+    console.error(`FAIL: ${name}`);
+    throw err;
+  }
+}
+
+runTest('All 14 LetSplit screen files and navigation files exist', () => {
+  const root = path.resolve(__dirname, '..');
+  const expectedFiles = [
+    'src/screens/main/DashboardScreen.js',
+    'src/screens/main/GroupsScreen.js',
+    'src/screens/main/ActivityScreen.js',
+    'src/screens/main/ProfileScreen.js',
+    'src/screens/groups/CreateGroupScreen.js',
+    'src/screens/groups/JoinGroupScreen.js',
+    'src/screens/groups/GroupDetailScreen.js',
+    'src/screens/groups/GroupMembersScreen.js',
+    'src/screens/groups/GroupSettingsScreen.js',
+    'src/screens/balances/GroupBalancesScreen.js',
+    'src/screens/expenses/AddEditExpenseScreen.js',
+    'src/screens/expenses/ExpenseDetailScreen.js',
+    'src/screens/settlements/RecordSettlementScreen.js',
+    'src/screens/profile/CsvExportScreen.js',
+    'src/navigation/MainTabs.js',
+    'src/navigation/RootNavigator.js',
+  ];
+
+  for (const relPath of expectedFiles) {
+    const absPath = path.join(root, relPath);
+    assert.ok(fs.existsSync(absPath), `Missing file: ${relPath}`);
+    const content = fs.readFileSync(absPath, 'utf8');
+    assert.ok(content.length > 100, `File unexpectedly empty: ${relPath}`);
+  }
+
+  const rootNavContent = fs.readFileSync(
+    path.join(root, 'src/navigation/RootNavigator.js'),
+    'utf8'
+  );
+  const expectedRoutes = [
+    'MainTabs',
+    'CreateGroup',
+    'JoinGroup',
+    'GroupDetail',
+    'GroupMembers',
+    'GroupSettings',
+    'GroupBalances',
+    'AddEditExpense',
+    'ExpenseDetail',
+    'RecordSettlement',
+    'CsvExport',
+  ];
+  for (const routeName of expectedRoutes) {
+    assert.ok(
+      rootNavContent.includes(`name="${routeName}"`),
+      `RootNavigator missing route: ${routeName}`
+    );
+  }
+  assert.ok(rootNavContent.includes('key="app"'), 'RootNavigator missing key="app"');
+  assert.ok(rootNavContent.includes('key="auth"'), 'RootNavigator missing key="auth"');
+});
+
+runTest('EXPENSE_CATEGORIES and FILTER_CATEGORIES match expected INR categories', () => {
+  assert.deepStrictEqual(EXPENSE_CATEGORIES, [
+    'Food',
+    'Travel',
+    'Groceries',
+    'Utilities',
+    'Stay',
+    'Other',
+  ]);
+  assert.deepStrictEqual(FILTER_CATEGORIES, [
+    'All',
+    'Food',
+    'Travel',
+    'Groceries',
+    'Utilities',
+    'Stay',
+    'Other',
+  ]);
+});
+
+runTest('findMemberForUid and isGroupAdminForUid handle claimed guests and SQLite cache hydration', () => {
+  const members = [
+    { id: 'guest_99', userId: 'uid_alice', role: 'MEMBER', status: 'ACTIVE', type: 'REGISTERED' },
+    { id: 'uid_bob', userId: 'uid_bob', role: 'ADMIN', status: 'ACTIVE', type: 'REGISTERED' },
+  ];
+
+  const aliceMember = findMemberForUid(members, 'uid_alice');
+  assert.strictEqual(aliceMember.id, 'guest_99');
+
+  // Group hydrated from SQLite may omit adminUserIds; role === 'ADMIN' on member must still grant admin.
+  const sqliteHydratedGroup = { id: 'g1', status: 'ACTIVE' };
+  assert.strictEqual(isGroupAdminForUid(sqliteHydratedGroup, members, 'uid_bob'), true);
+  assert.strictEqual(isGroupAdminForUid(sqliteHydratedGroup, members, 'uid_alice'), false);
+});
+
+runTest('computeUserDashboardStats counts active separately while including archived & PENDING balances', () => {
+  const stats = computeUserDashboardStats({
+    currentUid: 'uid_me',
+    groups: [
+      { id: 'g_active', name: 'Goa', status: 'ACTIVE' },
+      { id: 'g_arch', name: 'Old Trip', status: 'ARCHIVED' },
+    ],
+    membersByGroupId: {
+      g_active: [
+        { id: 'guest_claimed', userId: 'uid_me', status: 'ACTIVE', type: 'REGISTERED' },
+        { id: 'uid_peer', userId: 'uid_peer', status: 'ACTIVE', type: 'REGISTERED' },
+      ],
+      g_arch: [
+        { id: 'uid_me', userId: 'uid_me', status: 'ACTIVE', type: 'REGISTERED' },
+        { id: 'uid_peer', userId: 'uid_peer', status: 'ACTIVE', type: 'REGISTERED' },
+      ],
+    },
+    expensesByGroupId: {
+      g_active: [
+        {
+          id: 'e1',
+          amountPaise: 10000,
+          paidByMemberId: 'guest_claimed',
+          splits: { guest_claimed: 5000, uid_peer: 5000 },
+          syncStatus: 'PENDING',
+          deletedAt: null,
+        },
+      ],
+      g_arch: [
+        {
+          id: 'e2',
+          amountPaise: 6000,
+          paidByMemberId: 'uid_peer',
+          splits: { uid_me: 3000, uid_peer: 3000 },
+          syncStatus: 'SYNCED',
+          deletedAt: null,
+        },
+      ],
+    },
+    settlementsByGroupId: {},
+  });
+
+  assert.strictEqual(stats.activeGroupCount, 1);
+  assert.strictEqual(stats.archivedGroupCount, 1);
+  assert.strictEqual(stats.totalGroupExpensesPaise, 16000);
+  assert.strictEqual(stats.owedToYouPaise, 5000);
+  assert.strictEqual(stats.youOwePaise, 3000);
+  assert.strictEqual(stats.overallNetPaise, 2000);
+});
+
+runTest('isExpenseLocked and isSettlementLocked detect removed member references', () => {
+  const group = { id: 'g1', removedMemberIds: ['m_removed'] };
+  const members = [{ id: 'm_active', status: 'ACTIVE' }];
+  const removedSet = getRemovedMemberSet(group, members);
+
+  assert.strictEqual(
+    isExpenseLocked(
+      {
+        paidByMemberId: 'm_active',
+        participantMemberIds: ['m_active', 'm_removed'],
+        splits: { m_active: 500, m_removed: 500 },
+      },
+      removedSet
+    ),
+    true
+  );
+  assert.strictEqual(
+    isExpenseLocked(
+      {
+        paidByMemberId: 'm_active',
+        participantMemberIds: ['m_active'],
+        splits: { m_active: 500 },
+      },
+      removedSet
+    ),
+    false
+  );
+  assert.strictEqual(
+    isSettlementLocked({ fromMemberId: 'm_removed', toMemberId: 'm_active' }, removedSet),
+    true
+  );
+});
