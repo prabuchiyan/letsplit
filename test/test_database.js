@@ -569,16 +569,18 @@ function createInMemorySqliteDb() {
     },
 
     withTransactionSync(callback) {
+      if (txDepth > 0) {
+        throw new Error('cannot start a transaction within a transaction');
+      }
       const snapshot = cloneTablesState();
       txDepth += 1;
       try {
-        const result = callback();
-        txDepth -= 1;
-        return result;
+        callback();
       } catch (err) {
-        txDepth -= 1;
         restoreTablesState(snapshot);
         throw err;
+      } finally {
+        txDepth -= 1;
       }
     },
 
@@ -954,20 +956,73 @@ runTest('settlements and sync_meta upserts and reads work cleanly', () => {
   assert.strictEqual(activeSettlements[0].amountPaise, 50000);
 
   assert.strictEqual(cache.getSyncMeta('grp_1'), null);
-  cache.setSyncMeta('grp_1', {
+  const meta1 = cache.setSyncMeta('grp_1', {
     lastExpensesSyncAt: '2026-12-02T12:00:00Z',
     lastSettlementsSyncAt: '2026-12-02T12:05:00Z',
   });
+  assert.strictEqual(meta1.groupId, 'grp_1');
+  assert.strictEqual(meta1.lastExpensesSyncAt, '2026-12-02T12:00:00Z');
   let meta = cache.getSyncMeta('grp_1');
   assert.strictEqual(meta.groupId, 'grp_1');
   assert.strictEqual(meta.lastExpensesSyncAt, '2026-12-02T12:00:00Z');
   assert.strictEqual(meta.lastSettlementsSyncAt, '2026-12-02T12:05:00Z');
 
   // Partial update preserves previous timestamps
-  cache.setSyncMeta('grp_1', { lastMembersSyncAt: '2026-12-02T12:10:00Z' });
+  const meta2 = cache.setSyncMeta('grp_1', { lastMembersSyncAt: '2026-12-02T12:10:00Z' });
+  assert.strictEqual(meta2.lastMembersSyncAt, '2026-12-02T12:10:00Z');
   meta = cache.getSyncMeta('grp_1');
   assert.strictEqual(meta.lastExpensesSyncAt, '2026-12-02T12:00:00Z');
   assert.strictEqual(meta.lastMembersSyncAt, '2026-12-02T12:10:00Z');
+});
+
+runTest('upsertExpenses and enqueuePendingExpense reject float or negative splits values', () => {
+  const db = createInMemorySqliteDb();
+  initDatabase(db);
+  const cache = cacheRepository(db);
+  const queue = queueRepository(db);
+
+  assert.throws(
+    () =>
+      cache.upsertExpenses([
+        {
+          id: 'exp_float_split',
+          groupId: 'grp_1',
+          description: 'Float Split',
+          amountPaise: 100,
+          paidByMemberId: 'mem_1',
+          splits: { mem_1: 50.5, mem_2: 49.5 },
+          expenseDate: '2026-12-02',
+        },
+      ]),
+    /splits\[mem_1\]/
+  );
+
+  assert.throws(
+    () =>
+      cache.upsertExpenses([
+        {
+          id: 'exp_neg_split',
+          groupId: 'grp_1',
+          description: 'Negative Split',
+          amountPaise: 100,
+          paidByMemberId: 'mem_1',
+          splits: { mem_1: -10 },
+          expenseDate: '2026-12-02',
+        },
+      ]),
+    /splits\[mem_1\]/
+  );
+
+  assert.throws(
+    () =>
+      queue.enqueuePendingExpense({
+        id: 'exp_q_float_split',
+        groupId: 'grp_1',
+        amountPaise: 100,
+        splits: { mem_1: 50.5 },
+      }),
+    /splits\[mem_1\]/
+  );
 });
 
 runTest('queueRepository handles idempotent enqueue, counts, FAILED/SYNCED transitions, and transaction sync', () => {
@@ -1067,8 +1122,47 @@ runTest('queueRepository handles idempotent enqueue, counts, FAILED/SYNCED trans
   assert.strictEqual(queue.getPendingQueueItems().length, 1);
   assert.strictEqual(queue.getPendingQueueItems({ includeFailed: true }).length, 2);
 
+  // Re-enqueuing a FAILED item preserves FAILED status, retryCount, and lastError
+  const reEnqueuedFailed = queue.enqueuePendingExpense({
+    id: 'exp_q1',
+    groupId: 'grp_1',
+    description: 'Cab Retry Payload',
+    amountPaise: 48000,
+    paidByMemberId: 'mem_1',
+    splits: { mem_1: 24000, mem_2: 24000 },
+    expenseDate: '2026-12-02',
+  });
+  assert.strictEqual(reEnqueuedFailed.status, 'FAILED');
+  assert.strictEqual(reEnqueuedFailed.retryCount, 1);
+  assert.strictEqual(reEnqueuedFailed.lastError, 'Network timeout');
+  assert.strictEqual(
+    db.getAllSync('SELECT sync_status FROM expenses WHERE id = ?', ['exp_q1'])[0].sync_status,
+    'FAILED'
+  );
+
+  // markQueueItemStatus normalizes Error instances to message string and returns updated item
+  const failedFromError = queue.markQueueItemStatus(item2.id, 'FAILED', new Error('Firestore 503'));
+  assert.strictEqual(failedFromError.status, 'FAILED');
+  assert.strictEqual(failedFromError.retryCount, 1);
+  assert.strictEqual(failedFromError.lastError, 'Firestore 503');
+
   queue.markExpenseSynced('exp_q1');
-  queue.markQueueItemStatus(item2.id, 'SYNCED');
+  const syncedItem2 = queue.markQueueItemStatus(item2.id, 'SYNCED');
+  assert.strictEqual(syncedItem2.status, 'SYNCED');
+  assert.strictEqual(syncedItem2.lastError, null);
+
+  // Re-enqueuing an already SYNCED item preserves SYNCED status and does not regress
+  const reEnqueuedSynced = queue.enqueuePendingExpense({
+    id: 'exp_q1',
+    groupId: 'grp_1',
+    description: 'Accidental Re-enqueue',
+    amountPaise: 48000,
+  });
+  assert.strictEqual(reEnqueuedSynced.status, 'SYNCED');
+  assert.strictEqual(
+    db.getAllSync('SELECT sync_status FROM expenses WHERE id = ?', ['exp_q1'])[0].sync_status,
+    'SYNCED'
+  );
 
   assert.deepStrictEqual(queue.hasUnsyncedItems(), { pendingCount: 0, failedCount: 0 });
   const expQ1 = cache.getAllActiveExpenses('grp_1').find((e) => e.id === 'exp_q1');
@@ -1111,16 +1205,28 @@ runTest('cacheRepository supports (groupId, items) overload for members, expense
   assert.strictEqual(cache.getAllActiveSettlements('grp_overload')[0].groupId, 'grp_overload');
 });
 
-runTest('withTransactionSync rolls back on error and clearAllLocalData clears all tables', () => {
+runTest('withTransactionSync returns undefined, rejects nested transactions, rolls back on error, and clearAllLocalData clears all tables', () => {
   const db = createInMemorySqliteDb();
   initDatabase(db);
   const cache = cacheRepository(db);
   const queue = queueRepository(db);
 
+  const txReturn = db.withTransactionSync(() => 'should-not-leak');
+  assert.strictEqual(txReturn, undefined);
+
+  assert.throws(() => {
+    db.withTransactionSync(() => {
+      db.withTransactionSync(() => {});
+    });
+  }, /within a transaction/i);
+
   cache.upsertGroups([{ id: 'grp_1', name: 'Test Group' }]);
   assert.throws(() => {
     db.withTransactionSync(() => {
-      cache.upsertGroups([{ id: 'grp_2', name: 'Rolled Back' }]);
+      db.runSync(
+        'INSERT INTO groups (id, name) VALUES (?, ?)',
+        ['grp_2', 'Rolled Back']
+      );
       throw new Error('Simulated failure');
     });
   }, /Simulated failure/);

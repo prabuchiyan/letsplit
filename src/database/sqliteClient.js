@@ -72,6 +72,32 @@ function assertPositivePaise(value, fieldName = 'amountPaise') {
 }
 
 /**
+ * Validate that an expense splits map (if provided) is a plain object mapping
+ * non-empty memberId keys to non-negative safe integer paise values.
+ * @param {unknown} splits
+ * @returns {Record<string, number>}
+ */
+function validateSplitsMap(splits) {
+  if (splits === undefined || splits === null) {
+    return {};
+  }
+  if (typeof splits !== 'object' || Array.isArray(splits)) {
+    throw new Error('expense.splits must be a plain object');
+  }
+  for (const [memberId, sharePaise] of Object.entries(splits)) {
+    if (typeof memberId !== 'string' || memberId.trim().length === 0) {
+      throw new Error('expense.splits keys must be non-empty memberId strings');
+    }
+    if (!Number.isSafeInteger(sharePaise) || sharePaise < 0) {
+      throw new Error(
+        `expense.splits[${memberId}] must be a non-negative safe integer, received: ${String(sharePaise)}`
+      );
+    }
+  }
+  return splits;
+}
+
+/**
  * Parse a JSON column string with a fallback for null/empty values.
  * @template T
  * @param {string | null | undefined} jsonText
@@ -91,5 +117,6 @@ module.exports = {
   resetDatabaseClient,
   assertNonEmptyString,
   assertPositivePaise,
+  validateSplitsMap,
   parseJsonColumn,
 };

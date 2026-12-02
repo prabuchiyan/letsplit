@@ -3,6 +3,7 @@ const {
   getDatabase,
   assertNonEmptyString,
   assertPositivePaise,
+  validateSplitsMap,
   parseJsonColumn,
 } = require('./sqliteClient');
 
@@ -13,6 +14,16 @@ const EXPENSE_STATUS_BY_QUEUE_STATUS = {
   SYNCED: 'SYNCED',
   FAILED: 'FAILED',
 };
+
+function normalizeLastError(lastError) {
+  if (lastError === null || lastError === undefined) {
+    return null;
+  }
+  if (lastError instanceof Error) {
+    return lastError.message || lastError.name || 'Unknown error';
+  }
+  return String(lastError);
+}
 
 function mapQueueRow(row) {
   return {
@@ -47,43 +58,62 @@ function queueRepository(dbClient) {
     );
     const groupId = assertNonEmptyString(expensePayload.groupId, 'expensePayload.groupId');
     assertPositivePaise(expensePayload.amountPaise, 'expensePayload.amountPaise');
+    if (expensePayload.splits !== undefined && expensePayload.splits !== null) {
+      validateSplitsMap(expensePayload.splits);
+    }
 
     const normalizedPayload = { ...expensePayload, id: expenseId };
     const nowIso = new Date().toISOString();
     const queueId = generateUuidV4();
 
-    return db.withTransactionSync(() => {
-      db.runSync(
-        `INSERT INTO sync_queue (
-          id, entity_type, entity_id, group_id, payload_json,
-          status, retry_count, last_error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(entity_id) DO UPDATE SET
-          payload_json = excluded.payload_json,
-          group_id = excluded.group_id,
-          status = excluded.status,
-          retry_count = excluded.retry_count,
-          last_error = excluded.last_error,
-          updated_at = excluded.updated_at`,
-        [
-          queueId,
-          'EXPENSE',
-          expenseId,
-          groupId,
-          JSON.stringify(normalizedPayload),
-          'PENDING',
-          0,
-          null,
-          nowIso,
-          nowIso,
-        ]
-      );
+    let result = null;
+    db.withTransactionSync(() => {
+      const existingRows = db.getAllSync('SELECT * FROM sync_queue WHERE entity_id = ?', [
+        expenseId,
+      ]);
 
-      db.runSync('UPDATE expenses SET sync_status = ? WHERE id = ?', ['PENDING', expenseId]);
+      if (existingRows.length === 0) {
+        db.runSync(
+          `INSERT INTO sync_queue (
+            id, entity_type, entity_id, group_id, payload_json,
+            status, retry_count, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            queueId,
+            'EXPENSE',
+            expenseId,
+            groupId,
+            JSON.stringify(normalizedPayload),
+            'PENDING',
+            0,
+            null,
+            nowIso,
+            nowIso,
+          ]
+        );
+        db.runSync('UPDATE expenses SET sync_status = ? WHERE id = ?', ['PENDING', expenseId]);
+      } else {
+        const existing = existingRows[0];
+        if (existing.status === 'SYNCED') {
+          result = mapQueueRow(existing);
+          return;
+        }
+        // Preserve retry_count, last_error, and non-PENDING status (e.g. FAILED/SYNCING)
+        db.runSync(
+          `UPDATE sync_queue
+           SET payload_json = ?, group_id = ?, updated_at = ?
+           WHERE entity_id = ?`,
+          [JSON.stringify(normalizedPayload), groupId, nowIso, expenseId]
+        );
+        if (existing.status === 'PENDING') {
+          db.runSync('UPDATE expenses SET sync_status = ? WHERE id = ?', ['PENDING', expenseId]);
+        }
+      }
 
       const rows = db.getAllSync('SELECT * FROM sync_queue WHERE entity_id = ?', [expenseId]);
-      return mapQueueRow(rows[0]);
+      result = mapQueueRow(rows[0]);
     });
+    return result;
   }
 
   function getPendingQueueItems({ includeFailed = false } = {}) {
@@ -116,7 +146,8 @@ function queueRepository(dbClient) {
       throw new Error(`Invalid sync queue status: ${String(status)}`);
     }
 
-    return db.withTransactionSync(() => {
+    let result = null;
+    db.withTransactionSync(() => {
       const existingRows = db.getAllSync('SELECT * FROM sync_queue WHERE id = ?', [id]);
       if (existingRows.length === 0) {
         throw new Error(`Sync queue item not found: ${id}`);
@@ -124,7 +155,7 @@ function queueRepository(dbClient) {
       const existing = existingRows[0];
       const nextRetryCount =
         status === 'FAILED' ? Number(existing.retry_count || 0) + 1 : Number(existing.retry_count || 0);
-      const nextLastError = status === 'SYNCED' ? null : (lastError ?? null);
+      const nextLastError = status === 'SYNCED' ? null : normalizeLastError(lastError);
       const nowIso = new Date().toISOString();
 
       db.runSync(
@@ -142,8 +173,9 @@ function queueRepository(dbClient) {
       }
 
       const updatedRows = db.getAllSync('SELECT * FROM sync_queue WHERE id = ?', [id]);
-      return mapQueueRow(updatedRows[0]);
+      result = mapQueueRow(updatedRows[0]);
     });
+    return result;
   }
 
   function markExpenseSynced(expenseId) {

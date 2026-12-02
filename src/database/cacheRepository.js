@@ -2,6 +2,7 @@ const {
   getDatabase,
   assertNonEmptyString,
   assertPositivePaise,
+  validateSplitsMap,
   parseJsonColumn,
 } = require('./sqliteClient');
 
@@ -240,10 +241,7 @@ function cacheRepository(dbClient) {
         );
         const expenseDate = assertNonEmptyString(expense.expenseDate, 'expense.expenseDate');
 
-        const splits = expense.splits === undefined || expense.splits === null ? {} : expense.splits;
-        if (typeof splits !== 'object' || Array.isArray(splits)) {
-          throw new Error('expense.splits must be a plain object');
-        }
+        const splits = validateSplitsMap(expense.splits);
 
         const participantMemberIds = Array.isArray(expense.participantMemberIds)
           ? expense.participantMemberIds
@@ -470,9 +468,10 @@ function cacheRepository(dbClient) {
       throw new Error('meta must be an object');
     }
 
-    return db.withTransactionSync(() => {
+    let next = null;
+    db.withTransactionSync(() => {
       const existing = getSyncMeta(groupId);
-      const next = {
+      next = {
         groupId,
         lastExpensesSyncAt:
           meta.lastExpensesSyncAt !== undefined
@@ -509,9 +508,8 @@ function cacheRepository(dbClient) {
           next.lastMembersSyncAt ?? null,
         ]
       );
-
-      return next;
     });
+    return next;
   }
 
   return {
