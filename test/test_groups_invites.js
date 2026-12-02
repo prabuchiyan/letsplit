@@ -312,6 +312,7 @@ async function main() {
     assert.deepStrictEqual(group.adminUserIds, ['uid_alice']);
     assert.deepStrictEqual(group.removedMemberIds, []);
     assert.strictEqual(group.lastJoinInviteHash, null);
+    assert.strictEqual(group.lastPromotedMemberId, null);
 
     assert.strictEqual(adminMember.id, 'uid_alice');
     assert.strictEqual(adminMember.groupId, 'grp_uuid_1');
@@ -455,6 +456,21 @@ async function main() {
           expiresInDays: 7,
         }),
       /guest/i
+    );
+
+    // Reject claiming a non-existent memberId
+    await assert.rejects(
+      () =>
+        inviteSvc.createGroupInvite({
+          groupId: 'grp_1',
+          groupName: 'Office Lunch',
+          adminUid: 'uid_alice',
+          label: 'Missing Guest Claim',
+          claimMemberId: 'does_not_exist',
+          maxUses: 1,
+          expiresInDays: 7,
+        }),
+      (err) => err.message === 'Guest member not found'
     );
   });
 
@@ -1084,6 +1100,7 @@ async function main() {
     });
     assert.strictEqual(store.members.get(`${group.id}/${guest.id}`).role, 'ADMIN');
     assert.deepStrictEqual(store.groups.get(group.id).adminUserIds, ['uid_alice', 'uid_bob']);
+    assert.strictEqual(store.groups.get(group.id).lastPromotedMemberId, guest.id);
 
     // Original creator Alice can now be removed at ₹0 because uid_bob is an active ADMIN in adminUserIds
     await groupSvc.removeMember({
@@ -1108,6 +1125,147 @@ async function main() {
     );
   });
 
+  await runTest('leaveGroupVoluntarily works for claimed-guest member (including after prior standard leave) and ARCHIVED guards block mutations', async () => {
+    const { store, firestoreDeps } = createMockFirestore();
+    let uuidSeq = 0;
+    let codeSeq = 0;
+    const codes = ['INV12345', 'INV67890'];
+    const groupSvc = createGroupService({
+      ...firestoreDeps,
+      generateUuidV4: () => `arch_${++uuidSeq}`,
+    });
+    const inviteSvc = createInviteService({
+      ...firestoreDeps,
+      generateInviteCode: () => codes[codeSeq++],
+      now: () => Date.UTC(2026, 11, 2, 10, 0, 0),
+    });
+
+    const { group } = await groupSvc.createGroup({
+      name: 'Claimed Leave & Archive Test',
+      description: '',
+      creatorUid: 'uid_alice',
+      creatorDisplayName: 'Alice',
+    });
+
+    // Bob joins normally, leaves, then later claims a guest (memberId != uid_bob) and leaves again
+    const generalInv = await inviteSvc.createGroupInvite({
+      groupId: group.id,
+      groupName: group.name,
+      adminUid: 'uid_alice',
+      label: 'General',
+      claimMemberId: null,
+      maxUses: 3,
+      expiresInDays: 7,
+    });
+    await inviteSvc.redeemInviteCode({
+      rawCode: generalInv.rawCode,
+      userUid: 'uid_bob',
+      userDisplayName: 'Bob',
+    });
+    await groupSvc.leaveGroupVoluntarily({
+      groupId: group.id,
+      memberId: 'uid_bob',
+      uid: 'uid_bob',
+      memberNetBalancePaise: 0,
+    });
+    assert.strictEqual(store.members.get(`${group.id}/uid_bob`).status, 'REMOVED');
+
+    const guestBob = await groupSvc.addGuestMember({
+      groupId: group.id,
+      displayName: 'Bob Guest Slot',
+      adminUid: 'uid_alice',
+    });
+    const claimInv = await inviteSvc.createGroupInvite({
+      groupId: group.id,
+      groupName: group.name,
+      adminUid: 'uid_alice',
+      label: 'Claim Bob',
+      claimMemberId: guestBob.id,
+      maxUses: 1,
+      expiresInDays: 7,
+    });
+    const claimed = await inviteSvc.redeemInviteCode({
+      rawCode: claimInv.rawCode,
+      userUid: 'uid_bob',
+      userDisplayName: 'Bob Reclaimed',
+    });
+    assert.strictEqual(claimed.memberId, guestBob.id);
+    assert.notStrictEqual(claimed.memberId, 'uid_bob');
+
+    // Voluntary leave on claimed guest (memberId != uid_bob) works cleanly
+    await groupSvc.leaveGroupVoluntarily({
+      groupId: group.id,
+      memberId: guestBob.id,
+      uid: 'uid_bob',
+      memberNetBalancePaise: 0,
+    });
+    assert.strictEqual(store.members.get(`${group.id}/${guestBob.id}`).status, 'REMOVED');
+    assert.deepStrictEqual(store.groups.get(group.id).memberUserIds, ['uid_alice']);
+    assert.ok(store.groups.get(group.id).removedMemberIds.includes(guestBob.id));
+    assert.deepStrictEqual(store.groups.get(group.id).adminUserIds, ['uid_alice']);
+
+    // Add active registered Charlie and guest Dave, then archive group to verify ARCHIVED guards
+    store.groups.get(group.id).memberUserIds.push('uid_charlie');
+    store.members.set(`${group.id}/uid_charlie`, {
+      id: 'uid_charlie',
+      groupId: group.id,
+      displayName: 'Charlie',
+      type: 'REGISTERED',
+      userId: 'uid_charlie',
+      role: 'MEMBER',
+      status: 'ACTIVE',
+    });
+    const guestDave = await groupSvc.addGuestMember({
+      groupId: group.id,
+      displayName: 'Dave Guest',
+      adminUid: 'uid_alice',
+    });
+
+    await groupSvc.setGroupArchiveStatus({ groupId: group.id, status: 'ARCHIVED' });
+
+    await assert.rejects(
+      () =>
+        inviteSvc.createGroupInvite({
+          groupId: group.id,
+          groupName: group.name,
+          adminUid: 'uid_alice',
+          label: 'Blocked',
+          claimMemberId: null,
+          maxUses: 1,
+          expiresInDays: 7,
+        }),
+      /archived/i
+    );
+    await assert.rejects(
+      () =>
+        groupSvc.removeMember({
+          groupId: group.id,
+          targetMemberId: guestDave.id,
+          memberNetBalancePaise: 0,
+          actingUid: 'uid_alice',
+        }),
+      /archived/i
+    );
+    await assert.rejects(
+      () =>
+        groupSvc.leaveGroupVoluntarily({
+          groupId: group.id,
+          memberId: 'uid_charlie',
+          uid: 'uid_charlie',
+          memberNetBalancePaise: 0,
+        }),
+      /archived/i
+    );
+    await assert.rejects(
+      () =>
+        groupSvc.promoteMemberToAdmin({
+          groupId: group.id,
+          targetMemberId: 'uid_charlie',
+        }),
+      /archived/i
+    );
+  });
+
   await runTest('firestore.rules and firestore.indexes.json exist and contain required policies and indexes', async () => {
     const rootDir = path.join(__dirname, '..');
     const rulesPath = path.join(rootDir, 'firestore.rules');
@@ -1125,6 +1283,16 @@ async function main() {
     assert.ok(rules.includes('d.adminUserIds == [request.auth.uid]'));
     assert.ok(rules.includes('request.auth.uid in groupData(groupId).adminUserIds'));
     assert.ok(rules.includes('next.memberUserIds.hasAll(next.adminUserIds)'));
+    assert.ok(rules.includes('listValue.toSet().size() == listValue.size()'));
+    assert.ok(rules.includes('isUniqueList(next.memberUserIds)'));
+    assert.ok(rules.includes('isUniqueList(next.removedMemberIds)'));
+    assert.ok(rules.includes('expData.splits.keys().hasAny(g.removedMemberIds)'));
+    assert.ok(rules.includes('splits.keys().toSet() =='));
+    assert.ok(rules.includes('!expenseReferencesRemovedMember(groupId, request.resource.data)'));
+    assert.ok(rules.includes('!settlementReferencesRemovedMember(groupId, request.resource.data)'));
+    assert.ok(rules.includes('isValidInviteClaimTarget('));
+    assert.ok(rules.includes('lastPromotedMemberId'));
+    assert.ok(rules.includes('.removeAll('));
     assert.ok(rules.includes('function isGroupActive(groupId)'));
     assert.ok(rules.includes('allow list: if false;'));
     assert.ok(rules.includes('getAfter('));

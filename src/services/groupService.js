@@ -116,6 +116,7 @@ function createGroupService(deps = {}) {
       adminUserIds: [uid],
       removedMemberIds: [],
       lastJoinInviteHash: null,
+      lastPromotedMemberId: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -385,6 +386,14 @@ function createGroupService(deps = {}) {
     }
 
     const targetUid = memberData.userId.trim();
+    if (
+      memberData.role === 'ADMIN' &&
+      Array.isArray(groupData?.adminUserIds) &&
+      groupData.adminUserIds.includes(targetUid)
+    ) {
+      return { groupId: gid, memberId: mid, userId: targetUid, role: 'ADMIN' };
+    }
+
     const now = resolveTimestamp(fb.serverTimestamp);
     const batch = fb.writeBatch(db);
     batch.update(memberRef, {
@@ -393,6 +402,7 @@ function createGroupService(deps = {}) {
     });
     batch.update(groupRef, {
       adminUserIds: fb.arrayUnion(targetUid),
+      lastPromotedMemberId: mid,
       updatedAt: now,
     });
     await batch.commit();

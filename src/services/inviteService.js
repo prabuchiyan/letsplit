@@ -140,6 +140,9 @@ function createInviteService(deps = {}) {
         fb,
         fb.doc(db, 'groups', gid, 'members', normalizedClaimMemberId)
       );
+      if (typeof fb.getDoc === 'function' && !targetMember) {
+        throw new Error('Guest member not found');
+      }
       if (targetMember && (targetMember.type !== 'GUEST' || targetMember.status !== 'ACTIVE')) {
         throw new Error('Guest-claim invite must target an active GUEST member');
       }
