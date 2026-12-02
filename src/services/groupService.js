@@ -113,6 +113,7 @@ function createGroupService(deps = {}) {
       status: 'ACTIVE',
       createdByUid: uid,
       memberUserIds: [uid],
+      adminUserIds: [uid],
       removedMemberIds: [],
       lastJoinInviteHash: null,
       createdAt: now,
@@ -245,11 +246,18 @@ function createGroupService(deps = {}) {
         effectiveActingUid && memberData.userId === effectiveActingUid;
       const isSoleRegistered =
         groupData && Array.isArray(groupData.memberUserIds) && groupData.memberUserIds.length <= 1;
+      const hasAdminList = groupData && Array.isArray(groupData.adminUserIds);
+      const hasOtherAdminInGroup = hasAdminList
+        ? groupData.adminUserIds.some((id) => id !== memberData.userId)
+        : true;
       const canQueryMembers =
         typeof fb.getDocs === 'function' && typeof fb.collection === 'function';
-      const anotherAdminExists = canQueryMembers
+      const anotherAdminInMembers = canQueryMembers
         ? await hasAnotherActiveAdmin(fb, db, gid, mid)
         : !(isSoleRegistered || isSelfRemoval);
+      const anotherAdminExists = hasAdminList
+        ? hasOtherAdminInGroup && anotherAdminInMembers
+        : anotherAdminInMembers;
       if (!anotherAdminExists) {
         throw new Error(
           'Sole admin cannot remove themselves; promote another admin or delete the group'
@@ -270,6 +278,9 @@ function createGroupService(deps = {}) {
     };
     if (memberData.type === 'REGISTERED' && typeof memberData.userId === 'string' && memberData.userId) {
       groupUpdates.memberUserIds = fb.arrayRemove(memberData.userId);
+      if (memberData.role === 'ADMIN') {
+        groupUpdates.adminUserIds = fb.arrayRemove(memberData.userId);
+      }
     }
     batch.update(groupRef, groupUpdates);
     await batch.commit();
@@ -359,22 +370,34 @@ function createGroupService(deps = {}) {
     }
 
     const memberData = await readExistingDoc(fb, memberRef);
-    if (memberData) {
-      if (memberData.status !== 'ACTIVE') {
-        throw new Error('Only active members can be promoted to admin');
-      }
-      if (memberData.type !== 'REGISTERED' || !memberData.userId) {
-        throw new Error('Only registered members can be promoted to admin');
-      }
+    if (!memberData) {
+      throw new Error(`Member not found: ${mid}`);
+    }
+    if (memberData.status !== 'ACTIVE') {
+      throw new Error('Only active members can be promoted to admin');
+    }
+    if (
+      memberData.type !== 'REGISTERED' ||
+      typeof memberData.userId !== 'string' ||
+      memberData.userId.trim().length === 0
+    ) {
+      throw new Error('Only registered members can be promoted to admin');
     }
 
+    const targetUid = memberData.userId.trim();
     const now = resolveTimestamp(fb.serverTimestamp);
-    await fb.updateDoc(memberRef, {
+    const batch = fb.writeBatch(db);
+    batch.update(memberRef, {
       role: 'ADMIN',
       updatedAt: now,
     });
+    batch.update(groupRef, {
+      adminUserIds: fb.arrayUnion(targetUid),
+      updatedAt: now,
+    });
+    await batch.commit();
 
-    return { groupId: gid, memberId: mid, role: 'ADMIN' };
+    return { groupId: gid, memberId: mid, userId: targetUid, role: 'ADMIN' };
   }
 
   async function setGroupArchiveStatus({ groupId, status }) {

@@ -61,10 +61,7 @@ service cloud.firestore {
 
     function isGroupAdmin(groupId) {
       return isGroupMember(groupId)
-        && exists(memberPath(groupId, request.auth.uid))
-        && memberData(groupId, request.auth.uid).role == 'ADMIN'
-        && memberData(groupId, request.auth.uid).status == 'ACTIVE'
-        && memberData(groupId, request.auth.uid).userId == request.auth.uid;
+        && request.auth.uid in groupData(groupId).adminUserIds;
     }
 
     function checkInviteRedemptionDocs(codeHash, groupId) {
@@ -108,6 +105,7 @@ service cloud.firestore {
         && d.status == 'ACTIVE'
         && d.createdByUid == request.auth.uid
         && d.memberUserIds == [request.auth.uid]
+        && d.adminUserIds == [request.auth.uid]
         && d.removedMemberIds == []
         && d.lastJoinInviteHash == null
         && isValidCreatorMemberAfter(groupId);
@@ -131,13 +129,17 @@ service cloud.firestore {
               'description',
               'status',
               'memberUserIds',
+              'adminUserIds',
               'removedMemberIds',
               'updatedAt'
             ])
             && next.name is string
             && next.name.size() > 0
             && next.memberUserIds.size() >= 1
+            && next.adminUserIds is list
+            && next.adminUserIds.size() >= 1
             && prev.memberUserIds.hasAll(next.memberUserIds)
+            && next.memberUserIds.hasAll(next.adminUserIds)
             && next.removedMemberIds.hasAll(prev.removedMemberIds)
           )
         );
@@ -239,6 +241,7 @@ service cloud.firestore {
         && d.displayName.size() > 0
         && groupDataAfter(groupId).createdByUid == request.auth.uid
         && groupDataAfter(groupId).memberUserIds == [request.auth.uid]
+        && groupDataAfter(groupId).adminUserIds == [request.auth.uid]
         && groupDataAfter(groupId).status == 'ACTIVE';
     }
 
@@ -317,13 +320,20 @@ service cloud.firestore {
             && prev.type == 'REGISTERED'
             && next.role == 'ADMIN'
             && next.status == 'ACTIVE'
+            && prev.userId in groupDataAfter(groupId).adminUserIds
           )
           || (
             next.diff(prev).affectedKeys().hasOnly(['status', 'updatedAt'])
             && next.status == 'REMOVED'
             && next.role == prev.role
             && memberId in groupDataAfter(groupId).removedMemberIds
-            && (prev.type != 'REGISTERED' || !(prev.userId in groupDataAfter(groupId).memberUserIds))
+            && (
+              prev.type != 'REGISTERED'
+              || (
+                !(prev.userId in groupDataAfter(groupId).memberUserIds)
+                && !(prev.userId in groupDataAfter(groupId).adminUserIds)
+              )
+            )
           )
           || (
             next.diff(prev).affectedKeys().hasOnly(['displayName', 'updatedAt'])
