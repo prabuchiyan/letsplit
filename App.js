@@ -26,9 +26,7 @@ SplashScreen.preventAutoHideAsync().catch(() => {});
 
 function buildPaperTheme() {
   const fontConfig = {
-    default: {
-      fontFamily: TYPOGRAPHY.fontFamily.regular,
-    },
+    fontFamily: TYPOGRAPHY.fontFamily.regular,
   };
 
   return {
@@ -67,13 +65,18 @@ function isConnectivityError(err) {
  */
 function AppRuntime() {
   const dispatch = useDispatch();
-  const { isOnline, reportNetworkFailure, reportNetworkSuccess } = useNetwork();
+  const {
+    isOnline,
+    isChecking,
+    lastCheckedAt,
+    reportNetworkFailure,
+    reportNetworkSuccess,
+  } = useNetwork();
   const currentUid = useSelector((state) => state.auth?.user?.uid || null);
 
   const syncUnsubRef = React.useRef(null);
   const activeSyncUidRef = React.useRef(null);
   const isFlushingRef = React.useRef(false);
-  const prevOnlineRef = React.useRef(isOnline);
 
   const attemptQueueFlush = React.useCallback(
     async (uid) => {
@@ -173,13 +176,10 @@ function AppRuntime() {
   }, [dispatch, reportNetworkFailure]);
 
   React.useEffect(() => {
-    const transitionedOnline = !prevOnlineRef.current && isOnline;
-    prevOnlineRef.current = isOnline;
-
-    if (currentUid && (transitionedOnline || isOnline)) {
+    if (currentUid && !isChecking && isOnline && lastCheckedAt !== null) {
       attemptQueueFlush(currentUid);
     }
-  }, [isOnline, currentUid, attemptQueueFlush]);
+  }, [isOnline, isChecking, lastCheckedAt, currentUid, attemptQueueFlush]);
 
   return (
     <>
