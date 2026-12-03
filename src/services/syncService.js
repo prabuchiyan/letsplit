@@ -10,7 +10,7 @@ const {
   findExpenseRemovedMemberRefs,
   buildValidatedExpenseBase,
 } = require('./expenseService');
-const { setGroups, setGroupMembers } = require('../redux/slices/groupsSlice');
+const { setGroups, removeGroup, setGroupMembers } = require('../redux/slices/groupsSlice');
 const { setGroupExpenses, setGroupSettlements } = require('../redux/slices/ledgerSlice');
 const { setSyncStatus } = require('../redux/slices/syncSlice');
 
@@ -576,6 +576,8 @@ function createSyncService(deps = {}) {
           return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
         });
 
+        const previousCachedGroups = cacheRepo.getGroups();
+
         if (groups.length > 0) {
           cacheRepo.upsertGroups(groups);
         }
@@ -585,6 +587,22 @@ function createSyncService(deps = {}) {
         }
 
         const joinedIds = new Set(groups.map((g) => g.id));
+        const unsyncedItems = queueRepo.getPendingQueueItems({ includeFailed: true });
+
+        for (const cachedGroup of previousCachedGroups) {
+          const staleGroupId = cachedGroup && cachedGroup.id;
+          if (!staleGroupId || joinedIds.has(staleGroupId)) {
+            continue;
+          }
+          cleanupGroupSubscription(staleGroupId);
+          if (unsyncedItems.every((q) => q.groupId !== staleGroupId)) {
+            cacheRepo.removeGroupCache(staleGroupId);
+            if (typeof dispatch === 'function') {
+              dispatch(removeGroup(staleGroupId));
+            }
+          }
+        }
+
         for (const existingGroupId of Array.from(groupSubscriptions.keys())) {
           if (!joinedIds.has(existingGroupId)) {
             cleanupGroupSubscription(existingGroupId);

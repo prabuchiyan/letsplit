@@ -276,3 +276,40 @@ runTest('GroupDetailScreen preserves pagination depth across reduxExpenses updat
   assert.ok(detailSrc.includes('[groupId, queryCategory]'), 'Expected loader deps without reduxExpenses');
   assert.ok(detailSrc.includes('prevLoaderRef'), 'Expected separate reset vs redux refresh tracking');
 });
+
+runTest('Final review wave UI contracts are wired across offline discard, cache pruning, connectivity fallback, and polish screens', () => {
+  const root = path.resolve(__dirname, '..');
+  const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+
+  const detailSrc = read('src/screens/expenses/ExpenseDetailScreen.js');
+  assert.ok(detailSrc.includes('discardOfflineExpense'));
+  assert.ok(detailSrc.includes('Discard Unsynced Expense'));
+  assert.ok(detailSrc.includes('getQueueItemForExpense'));
+
+  const bannerSrc = read('src/components/OfflineSyncBanner.js');
+  assert.ok(bannerSrc.includes('discardOfflineExpense'));
+  assert.ok(bannerSrc.includes('View / Discard'));
+  assert.ok(bannerSrc.includes('isCheckingRelevant'));
+
+  const addEditSrc = read('src/screens/expenses/AddEditExpenseScreen.js');
+  assert.ok(addEditSrc.includes('hasInitializedSelectionRef'));
+  assert.ok(addEditSrc.includes('isConnectivityError'));
+  assert.ok(addEditSrc.includes('isOnline: false'));
+
+  const membersSrc = read('src/screens/groups/GroupMembersScreen.js');
+  assert.ok(membersSrc.includes('removeGroupCache(groupId, { forceClearQueue: true })'));
+  assert.ok(membersSrc.includes('isMountedRef'));
+
+  const settingsSrc = read('src/screens/groups/GroupSettingsScreen.js');
+  assert.ok(settingsSrc.includes('removeGroupCache(groupId, { forceClearQueue: true })'));
+
+  const profileSrc = read('src/screens/main/ProfileScreen.js');
+  assert.ok(profileSrc.includes('flushBeforeLogout'));
+  assert.ok(profileSrc.includes('flushOfflineQueue'));
+
+  const shellSrc = read('src/components/ScreenShell.js');
+  assert.ok(shellSrc.includes('typography.sizes?.lg || 20'));
+
+  const dashboardSrc = read('src/screens/main/DashboardScreen.js');
+  assert.ok(dashboardSrc.includes('maxHeight: 280'));
+});

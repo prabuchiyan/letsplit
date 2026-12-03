@@ -128,7 +128,7 @@ cd android
 
 Firebase Spark does not provide automatic scheduled Firestore bucket backups. Maintain periodic backups using LetSplit's built-in exports:
 
-1. **In-App Group Exports (`Profile -> Data Export`):**
+1. **In-App Group Exports (`Profile -> Export Group Data (CSV / JSON)` or `Group Settings -> Export Group Data (CSV / JSON)`):**
    - **Full JSON Backup (`letsplit-group-backup-v1`):** Exports complete group metadata, members (including claimed/guest status), all expenses (including soft-deleted audit records), settlements, and computed INR/paise member summaries into a timestamped `.json` file (`letsplit-<group>-backup-<timestamp>.json`) and opens the Android share sheet.
    - **CSV Reports:** Exports `Expenses CSV`, `Expense Shares CSV`, `Settlements CSV`, or `Balances CSV` with RFC-4180 quoting, formula-injection sanitization, and INR formatting.
    - Save exported `.json` / `.csv` files monthly (or after major trips) to personal cloud storage or a PC.

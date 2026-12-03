@@ -61,6 +61,10 @@ const {
   setSyncStatus,
   clearSyncState,
 } = require('../src/redux/slices/syncSlice');
+const {
+  isConnectivityError,
+  formatMutationError,
+} = require('../src/utils/networkErrors');
 
 function createLightweightSqliteDb() {
   const tables = new Map([
@@ -867,6 +871,8 @@ async function main() {
     testStore.dispatch(removeGroup('g1'));
     assert.strictEqual(testStore.getState().groups.activeGroupId, null);
     assert.strictEqual(testStore.getState().groups.items.length, 1);
+    assert.strictEqual(testStore.getState().ledger.expensesByGroupId.g1, undefined);
+    assert.strictEqual(testStore.getState().ledger.settlementsByGroupId.g1, undefined);
 
     resetAllState(testStore.dispatch);
     assert.strictEqual(testStore.getState().auth.isAuthenticated, false);
@@ -882,6 +888,38 @@ async function main() {
     testStore.dispatch(clearGroupsState());
     testStore.dispatch(clearLedgerState());
     testStore.dispatch(clearSyncState());
+  });
+
+  await runTest('isConnectivityError and formatMutationError classify transient offline errors accurately', async () => {
+    assert.strictEqual(isConnectivityError(null), false);
+    assert.strictEqual(isConnectivityError(undefined), false);
+
+    const unavailableErr = new Error('The service is currently unavailable.');
+    unavailableErr.code = 'unavailable';
+    assert.strictEqual(isConnectivityError(unavailableErr), true);
+
+    const networkCodeErr = new Error('Auth request failed');
+    networkCodeErr.code = 'auth/network-request-failed';
+    assert.strictEqual(isConnectivityError(networkCodeErr), true);
+
+    assert.strictEqual(isConnectivityError(new Error('Failed to get document because the client is offline.')), true);
+    assert.strictEqual(isConnectivityError(new Error('TypeError: Failed to fetch')), true);
+    assert.strictEqual(isConnectivityError(new Error('Network error occurred')), true);
+    assert.strictEqual(isConnectivityError(new Error('Request timeout after 4000ms')), true);
+
+    const permErr = new Error('Missing or insufficient permissions.');
+    permErr.code = 'permission-denied';
+    assert.strictEqual(isConnectivityError(permErr), false);
+    assert.strictEqual(isConnectivityError(new Error('Version conflict detected')), false);
+
+    assert.strictEqual(
+      formatMutationError(unavailableErr, 'Connection lost. Saved offline.'),
+      'Connection lost. Saved offline.'
+    );
+    assert.strictEqual(
+      formatMutationError(permErr, 'Connection lost. Saved offline.'),
+      'Missing or insufficient permissions.'
+    );
   });
 }
 

@@ -12,6 +12,7 @@ const { calculateGroupBalances } = require('../../calculations/balanceEngine');
 const { simplifyDebts } = require('../../calculations/debtSimplifier');
 const { formatPaiseToInr } = require('../../calculations/money');
 const { softDeleteSettlement } = require('../../services/settlementService');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 const {
   buildMembersById,
   formatShortDate,
@@ -25,7 +26,7 @@ const {
 function GroupBalancesScreen({ navigation, route }) {
   const { groupId } = route?.params || {};
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const dispatch = useDispatch();
 
   const user = useSelector((state) => state.auth?.user);
@@ -102,12 +103,29 @@ function GroupBalancesScreen({ navigation, route }) {
       });
       setDeleteTarget(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost. Deleting a settlement requires an online connection.'
+        )
+      );
       setDeleteTarget(null);
     } finally {
       setDeleting(false);
     }
-  }, [deleteTarget, user?.uid, groupId, isAdmin, removedSet, isOnline, dispatch]);
+  }, [
+    deleteTarget,
+    user?.uid,
+    groupId,
+    isAdmin,
+    removedSet,
+    isOnline,
+    dispatch,
+    reportNetworkFailure,
+  ]);
 
   return (
     <ScreenShell

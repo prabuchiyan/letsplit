@@ -1,5 +1,5 @@
 const React = require('react');
-const { View, Text, Pressable, Modal, StyleSheet } = require('react-native');
+const { View, Text, Pressable, Modal, ScrollView, StyleSheet } = require('react-native');
 const { MaterialCommunityIcons } = require('@expo/vector-icons');
 const { useSelector } = require('react-redux');
 const { useTheme } = require('../../context/ThemeContext');
@@ -570,7 +570,11 @@ function DashboardScreen({ navigation, setActiveTab }) {
               Choose which group to add an expense to:
             </Text>
 
-            <View style={{ gap: spacing.sm }}>
+            <ScrollView
+              style={{ maxHeight: 280 }}
+              contentContainerStyle={{ gap: spacing.sm }}
+              showsVerticalScrollIndicator={false}
+            >
               {activeGroups.map((group) => (
                 <Pressable
                   key={group.id}
@@ -606,7 +610,7 @@ function DashboardScreen({ navigation, setActiveTab }) {
                   />
                 </Pressable>
               ))}
-            </View>
+            </ScrollView>
 
             <Pressable
               onPress={() => setPickerVisible(false)}

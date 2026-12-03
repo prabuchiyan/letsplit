@@ -20,6 +20,7 @@ const { initDatabase } = require('./src/database/init');
 const { queueRepository } = require('./src/database/queueRepository');
 const { getFirebaseClients, isFirebaseConfigured } = require('./src/services/firebase');
 const { startGroupDeltaSync, flushOfflineQueue } = require('./src/services/syncService');
+const { isConnectivityError } = require('./src/utils/networkErrors');
 const RootNavigator = require('./src/navigation/RootNavigator');
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
@@ -48,15 +49,6 @@ function buildPaperTheme() {
       onError: DARK_THEME.textPrimary,
     },
   };
-}
-
-function isConnectivityError(err) {
-  const code = err && typeof err === 'object' ? String(err.code || '') : '';
-  const msg = err instanceof Error ? err.message : String(err || '');
-  return (
-    code === 'unavailable' ||
-    /unavailable|network|offline|timeout|failed to fetch/i.test(msg)
-  );
 }
 
 /**

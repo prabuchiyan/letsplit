@@ -18,12 +18,15 @@ const {
   checkLogoutSafety,
   logoutUser,
 } = require('../../services/authService');
+const { isFirebaseConfigured } = require('../../services/firebase');
+const { flushOfflineQueue } = require('../../services/syncService');
 const { updateDisplayNameLocal } = require('../../redux/slices/authSlice');
 const { resetAllState } = require('../../redux/store');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 
 function ProfileScreen({ navigation }) {
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const dispatch = useDispatch();
 
   const user = useSelector((state) => state.auth?.user);
@@ -40,6 +43,7 @@ function ProfileScreen({ navigation }) {
     pendingCount: 0,
     failedCount: 0,
   });
+  const [checkingLogout, setCheckingLogout] = React.useState(false);
   const [loggingOut, setLoggingOut] = React.useState(false);
 
   const isMountedRef = React.useRef(true);
@@ -85,29 +89,64 @@ function ProfileScreen({ navigation }) {
         setNameFeedback('Display name updated across your active groups.');
       }
     } catch (err) {
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
       if (isMountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(
+          formatMutationError(
+            err,
+            'Connection lost. Updating display name requires an online connection.'
+          )
+        );
       }
     } finally {
       if (isMountedRef.current) {
         setSavingName(false);
       }
     }
-  }, [isOnline, displayNameInput, user?.uid, groups, dispatch]);
+  }, [isOnline, displayNameInput, user?.uid, groups, dispatch, reportNetworkFailure]);
 
-  const handleRequestLogout = React.useCallback(() => {
-    setErrorMsg(null);
-    try {
-      const safety = checkLogoutSafety();
-      setUnsyncedCounts({
-        pendingCount: safety.pendingCount,
-        failedCount: safety.failedCount,
-      });
-    } catch (_err) {
-      setUnsyncedCounts({ pendingCount: 0, failedCount: 0 });
+  const handleRequestLogout = React.useCallback(async () => {
+    if (checkingLogout || loggingOut) {
+      return;
     }
-    setConfirmVisible(true);
-  }, []);
+    setErrorMsg(null);
+    setCheckingLogout(true);
+    try {
+      let safety = checkLogoutSafety();
+      if (isOnline && safety.pendingCount > 0 && isFirebaseConfigured()) {
+        try {
+          await flushOfflineQueue({
+            includeFailed: false,
+            dispatch,
+            currentUid: user?.uid,
+          });
+        } catch (flushErr) {
+          if (isConnectivityError(flushErr)) {
+            reportNetworkFailure();
+          }
+        }
+        safety = checkLogoutSafety();
+      }
+      if (isMountedRef.current) {
+        setUnsyncedCounts({
+          pendingCount: safety.pendingCount,
+          failedCount: safety.failedCount,
+        });
+        setConfirmVisible(true);
+      }
+    } catch (_err) {
+      if (isMountedRef.current) {
+        setUnsyncedCounts({ pendingCount: 0, failedCount: 0 });
+        setConfirmVisible(true);
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setCheckingLogout(false);
+      }
+    }
+  }, [checkingLogout, loggingOut, isOnline, dispatch, user?.uid, reportNetworkFailure]);
 
   const handleConfirmLogout = React.useCallback(async () => {
     setLoggingOut(true);
@@ -115,7 +154,13 @@ function ProfileScreen({ navigation }) {
     try {
       const hasUnsynced =
         unsyncedCounts.pendingCount > 0 || unsyncedCounts.failedCount > 0;
-      await logoutUser({ forceDiscard: hasUnsynced });
+      await logoutUser({
+        forceDiscard: hasUnsynced,
+        flushBeforeLogout:
+          isOnline && isFirebaseConfigured()
+            ? () => flushOfflineQueue({ includeFailed: false, dispatch, currentUid: user?.uid })
+            : undefined,
+      });
       // Close modal and reset local UI flags BEFORE resetAllState unmounts MainTabs.
       if (isMountedRef.current) {
         setConfirmVisible(false);
@@ -123,12 +168,17 @@ function ProfileScreen({ navigation }) {
       }
       resetAllState(dispatch);
     } catch (err) {
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
       if (isMountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(
+          formatMutationError(err, 'Connection lost while signing out. Please try again.')
+        );
         setLoggingOut(false);
       }
     }
-  }, [unsyncedCounts, dispatch]);
+  }, [unsyncedCounts, isOnline, dispatch, user?.uid, reportNetworkFailure]);
 
   const hasUnsynced =
     unsyncedCounts.pendingCount > 0 || unsyncedCounts.failedCount > 0;
@@ -439,17 +489,22 @@ function ProfileScreen({ navigation }) {
       </View>
 
       <Pressable
+        disabled={checkingLogout || loggingOut}
         onPress={handleRequestLogout}
         style={({ pressed }) => [
           styles.logoutBtn,
           {
             backgroundColor: colors.cardBg,
             borderColor: colors.danger,
-            opacity: pressed ? 0.8 : 1,
+            opacity: checkingLogout || loggingOut ? 0.6 : pressed ? 0.8 : 1,
           },
         ]}
       >
-        <MaterialCommunityIcons name="logout" size={18} color={colors.danger} />
+        {checkingLogout ? (
+          <ActivityIndicator size="small" color={colors.danger} />
+        ) : (
+          <MaterialCommunityIcons name="logout" size={18} color={colors.danger} />
+        )}
         <Text
           style={{
             color: colors.danger,
@@ -457,7 +512,7 @@ function ProfileScreen({ navigation }) {
             fontSize: typography.body.fontSize,
           }}
         >
-          Log Out
+          {checkingLogout ? 'Checking Sync...' : 'Log Out'}
         </Text>
       </Pressable>
 

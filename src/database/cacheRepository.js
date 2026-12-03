@@ -512,6 +512,46 @@ function cacheRepository(dbClient) {
     return next;
   }
 
+  function removeGroupCache(groupId, { forceClearQueue = false } = {}) {
+    assertNonEmptyString(groupId, 'groupId');
+
+    let result = null;
+    db.withTransactionSync(() => {
+      const unsyncedQueueRows = forceClearQueue
+        ? []
+        : db.getAllSync(
+            "SELECT id FROM sync_queue WHERE group_id = ? AND status IN ('PENDING', 'SYNCING', 'FAILED')",
+            [groupId]
+          );
+
+      db.runSync('DELETE FROM groups WHERE id = ?', [groupId]);
+      db.runSync('DELETE FROM group_members WHERE group_id = ?', [groupId]);
+      db.runSync('DELETE FROM settlements WHERE group_id = ?', [groupId]);
+      db.runSync('DELETE FROM sync_meta WHERE group_id = ?', [groupId]);
+
+      if (forceClearQueue || unsyncedQueueRows.length === 0) {
+        db.runSync('DELETE FROM expenses WHERE group_id = ?', [groupId]);
+        db.runSync('DELETE FROM sync_queue WHERE group_id = ?', [groupId]);
+      } else {
+        db.runSync('DELETE FROM expenses WHERE group_id = ? AND sync_status = ?', [
+          groupId,
+          'SYNCED',
+        ]);
+        db.runSync('DELETE FROM sync_queue WHERE group_id = ? AND status = ?', [
+          groupId,
+          'SYNCED',
+        ]);
+      }
+
+      result = {
+        groupId,
+        removed: true,
+        preservedQueueCount: unsyncedQueueRows.length,
+      };
+    });
+    return result;
+  }
+
   return {
     upsertGroups,
     upsertMembers,
@@ -524,6 +564,7 @@ function cacheRepository(dbClient) {
     getAllActiveSettlements,
     getSyncMeta,
     setSyncMeta,
+    removeGroupCache,
   };
 }
 

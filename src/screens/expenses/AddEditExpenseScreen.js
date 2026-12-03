@@ -13,6 +13,7 @@ const { useTheme } = require('../../context/ThemeContext');
 const { useNetwork } = require('../../context/NetworkContext');
 const ScreenShell = require('../../components/ScreenShell');
 const SplitEditor = require('../../components/SplitEditor');
+const EmptyState = require('../../components/EmptyState');
 const {
   parseRupeesToPaise,
   formatPaiseToDecimal,
@@ -26,6 +27,7 @@ const {
 } = require('../../services/expenseService');
 const { getFirebaseClients } = require('../../services/firebase');
 const { upsertExpenseLocal } = require('../../redux/slices/ledgerSlice');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 const {
   EXPENSE_CATEGORIES,
   findMemberForUid,
@@ -52,7 +54,7 @@ function AddEditExpenseScreen({ navigation, route }) {
   const isEdit = Boolean(expenseId);
 
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const dispatch = useDispatch();
 
   const user = useSelector((state) => state.auth?.user);
@@ -132,7 +134,7 @@ function AddEditExpenseScreen({ navigation, route }) {
   );
   const [splitEvaluation, setSplitEvaluation] = React.useState(null);
   const [category, setCategory] = React.useState(
-    existingExpense?.category || 'Food'
+    existingExpense ? existingExpense.category || '' : 'Food'
   );
   const [expenseDate, setExpenseDate] = React.useState(
     existingExpense?.expenseDate || formatIsoDate()
@@ -146,15 +148,21 @@ function AddEditExpenseScreen({ navigation, route }) {
   const [errorMsg, setErrorMsg] = React.useState(null);
   const [conflictRecord, setConflictRecord] = React.useState(null);
   const [hasConflict, setHasConflict] = React.useState(false);
+  const [expenseDeletedOrMissing, setExpenseDeletedOrMissing] = React.useState(false);
+
+  const hasInitializedSelectionRef = React.useRef(
+    Boolean(isEdit || activeMembers.length > 0)
+  );
 
   React.useEffect(() => {
     if (!isEdit && !paidByMemberId && defaultPayerId) {
       setPaidByMemberId(defaultPayerId);
     }
-    if (!isEdit && selectedMemberIds.length === 0 && activeMembers.length > 0) {
+    if (!isEdit && !hasInitializedSelectionRef.current && activeMembers.length > 0) {
+      hasInitializedSelectionRef.current = true;
       setSelectedMemberIds(activeMembers.map((m) => m.id));
     }
-  }, [isEdit, paidByMemberId, defaultPayerId, selectedMemberIds.length, activeMembers]);
+  }, [isEdit, paidByMemberId, defaultPayerId, activeMembers]);
 
   const isLocked = Boolean(
     isEdit && existingExpense && isExpenseLocked(existingExpense, removedSet)
@@ -219,6 +227,9 @@ function AddEditExpenseScreen({ navigation, route }) {
     setErrorMsg(null);
     if (conflictRecord) {
       applyRecordToForm(conflictRecord);
+      if (conflictRecord.deletedAt != null) {
+        setExpenseDeletedOrMissing(true);
+      }
       setConflictRecord(null);
       setHasConflict(false);
       return;
@@ -233,15 +244,28 @@ function AddEditExpenseScreen({ navigation, route }) {
       const { doc, getDoc } = require('firebase/firestore');
       const snap = await getDoc(doc(db, 'groups', groupId, 'expenses', expenseId));
       if (snap && snap.exists && snap.exists()) {
-        applyRecordToForm(snap.data());
+        const latestData = snap.data();
+        applyRecordToForm(latestData);
+        if (latestData && latestData.deletedAt != null) {
+          setExpenseDeletedOrMissing(true);
+        }
         setHasConflict(false);
       } else {
-        setErrorMsg('Expense no longer exists in cloud.');
+        setExpenseDeletedOrMissing(true);
+        setHasConflict(false);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost while reloading the latest expense.'
+        )
+      );
     }
-  }, [conflictRecord, applyRecordToForm, groupId, expenseId]);
+  }, [conflictRecord, applyRecordToForm, groupId, expenseId, reportNetworkFailure]);
 
   const handleSave = React.useCallback(async () => {
     if (isArchived) {
@@ -287,24 +311,42 @@ function AddEditExpenseScreen({ navigation, route }) {
 
     try {
       if (!isEdit) {
-        await createExpense({
-          groupId,
-          payload: {
-            description: trimmedDesc,
-            amountPaise: parsedAmount.paise,
-            paidByMemberId,
-            splitType,
-            participantMemberIds: splitEvaluation.participantMemberIds,
-            splits: splitEvaluation.splits,
-            category,
-            expenseDate: expenseDate.trim(),
-            notes: notes.trim(),
-          },
-          currentUid: user?.uid,
-          isOnline,
-          dispatch,
-          groupRemovedMemberIds: Array.from(removedSet),
-        });
+        const expensePayload = {
+          description: trimmedDesc,
+          amountPaise: parsedAmount.paise,
+          paidByMemberId,
+          splitType,
+          participantMemberIds: splitEvaluation.participantMemberIds,
+          splits: splitEvaluation.splits,
+          category,
+          expenseDate: expenseDate.trim(),
+          notes: notes.trim(),
+        };
+
+        try {
+          await createExpense({
+            groupId,
+            payload: expensePayload,
+            currentUid: user?.uid,
+            isOnline,
+            dispatch,
+            groupRemovedMemberIds: Array.from(removedSet),
+          });
+        } catch (createErr) {
+          if (isOnline && isConnectivityError(createErr)) {
+            reportNetworkFailure();
+            await createExpense({
+              groupId,
+              payload: expensePayload,
+              currentUid: user?.uid,
+              isOnline: false,
+              dispatch,
+              groupRemovedMemberIds: Array.from(removedSet),
+            });
+          } else {
+            throw createErr;
+          }
+        }
         navigation.goBack();
         return;
       }
@@ -343,8 +385,15 @@ function AddEditExpenseScreen({ navigation, route }) {
       if (err instanceof ConflictError || err?.code === 'VERSION_CONFLICT') {
         setHasConflict(true);
         setConflictRecord(err.cloudRecord || null);
+      } else if (isConnectivityError(err)) {
+        reportNetworkFailure();
       }
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost. Editing expenses requires an online connection.'
+        )
+      );
     } finally {
       setSubmitting(false);
     }
@@ -369,7 +418,22 @@ function AddEditExpenseScreen({ navigation, route }) {
     expenseId,
     loadedVersion,
     isAdmin,
+    reportNetworkFailure,
   ]);
+
+  if (isEdit && (!existingExpense || existingExpense.deletedAt != null || expenseDeletedOrMissing)) {
+    return (
+      <ScreenShell title="Edit Expense" subtitle={group?.name || ''}>
+        <EmptyState
+          icon="receipt-text-outline"
+          title="Expense not found"
+          description="This expense may have been deleted."
+          actionLabel="Go Back"
+          onAction={() => navigation.goBack()}
+        />
+      </ScreenShell>
+    );
+  }
 
   return (
     <ScreenShell

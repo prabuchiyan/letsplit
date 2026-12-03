@@ -170,17 +170,22 @@ function NetworkProvider({ children, probeFn, timeoutMs, probeUrl }) {
     checker.checkReachability();
 
     let subscription = null;
-    try {
-      const { AppState } = require('react-native');
-      if (AppState && typeof AppState.addEventListener === 'function') {
-        subscription = AppState.addEventListener('change', (nextAppState) => {
-          if (nextAppState === 'active') {
-            checker.checkReachability();
-          }
-        });
+    const isNodeRuntime =
+      typeof process !== 'undefined' &&
+      Boolean(process.versions && process.versions.node);
+    if (!isNodeRuntime) {
+      try {
+        const { AppState } = require('react-native');
+        if (AppState && typeof AppState.addEventListener === 'function') {
+          subscription = AppState.addEventListener('change', (nextAppState) => {
+            if (nextAppState === 'active') {
+              checker.checkReachability();
+            }
+          });
+        }
+      } catch (_err) {
+        // Allow running in non-RN environments such as pure Node test runners.
       }
-    } catch (_err) {
-      // Allow running in non-RN environments such as pure Node test runners.
     }
 
     return () => {

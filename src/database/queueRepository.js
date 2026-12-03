@@ -178,6 +178,15 @@ function queueRepository(dbClient) {
     return result;
   }
 
+  function getQueueItemForExpense(expenseId) {
+    assertNonEmptyString(expenseId, 'expenseId');
+    const rows = db.getAllSync(
+      'SELECT * FROM sync_queue WHERE entity_type = ? AND entity_id = ?',
+      ['EXPENSE', expenseId]
+    );
+    return rows.length > 0 ? mapQueueRow(rows[0]) : null;
+  }
+
   function markExpenseSynced(expenseId) {
     assertNonEmptyString(expenseId, 'expenseId');
     const nowIso = new Date().toISOString();
@@ -193,12 +202,58 @@ function queueRepository(dbClient) {
     });
   }
 
+  function discardOfflineExpense(expenseId) {
+    assertNonEmptyString(expenseId, 'expenseId');
+
+    let result = null;
+    db.withTransactionSync(() => {
+      const expenseRows = db.getAllSync(
+        'SELECT id, group_id, sync_status FROM expenses WHERE id = ?',
+        [expenseId]
+      );
+      if (expenseRows.length === 0) {
+        throw new Error(`Offline expense not found: ${expenseId}`);
+      }
+
+      const expense = expenseRows[0];
+      if (expense.sync_status !== 'FAILED' && expense.sync_status !== 'PENDING') {
+        throw new Error(
+          `Cannot discard already synced expense ${expenseId} (sync_status: ${expense.sync_status})`
+        );
+      }
+
+      const queueRows = db.getAllSync(
+        'SELECT id, group_id, status FROM sync_queue WHERE entity_type = ? AND entity_id = ?',
+        ['EXPENSE', expenseId]
+      );
+      if (queueRows.some((row) => row.status === 'SYNCED')) {
+        throw new Error(`Cannot discard already synced expense ${expenseId}`);
+      }
+
+      db.runSync('DELETE FROM sync_queue WHERE entity_type = ? AND entity_id = ?', [
+        'EXPENSE',
+        expenseId,
+      ]);
+      db.runSync('DELETE FROM expenses WHERE id = ?', [expenseId]);
+
+      result = {
+        expenseId,
+        groupId: expense.group_id || (queueRows[0] && queueRows[0].group_id) || null,
+        discarded: true,
+      };
+    });
+    return result;
+  }
+
   return {
     enqueuePendingExpense,
     getPendingQueueItems,
+    getQueueItemForExpense,
     hasUnsyncedItems,
     markQueueItemStatus,
     markExpenseSynced,
+    discardOfflineExpense,
+    discardFailedExpense: discardOfflineExpense,
   };
 }
 

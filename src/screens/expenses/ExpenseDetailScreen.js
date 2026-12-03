@@ -8,7 +8,12 @@ const ScreenShell = require('../../components/ScreenShell');
 const ConfirmModal = require('../../components/ConfirmModal');
 const EmptyState = require('../../components/EmptyState');
 const { formatPaiseToInr } = require('../../calculations/money');
+const { cacheRepository } = require('../../database/cacheRepository');
+const { queueRepository } = require('../../database/queueRepository');
 const { softDeleteExpense } = require('../../services/expenseService');
+const { setGroupExpenses } = require('../../redux/slices/ledgerSlice');
+const { setSyncStatus } = require('../../redux/slices/syncSlice');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 const {
   buildMembersById,
   formatShortDate,
@@ -21,7 +26,7 @@ const {
 function ExpenseDetailScreen({ navigation, route }) {
   const { groupId, expenseId } = route?.params || {};
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const dispatch = useDispatch();
 
   const user = useSelector((state) => state.auth?.user);
@@ -37,9 +42,10 @@ function ExpenseDetailScreen({ navigation, route }) {
     )
   );
 
-  const [confirmDelete, setConfirmDelete] = React.useState(false);
-  const [deleting, setDeleting] = React.useState(false);
+  const [confirmMode, setConfirmMode] = React.useState(null); // null | 'DELETE' | 'DISCARD'
+  const [actionBusy, setActionBusy] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState(null);
+  const [queueError, setQueueError] = React.useState(null);
 
   const membersById = React.useMemo(() => buildMembersById(members), [members]);
   const removedSet = React.useMemo(
@@ -51,10 +57,71 @@ function ExpenseDetailScreen({ navigation, route }) {
     [group, members, user?.uid]
   );
 
-  const handleDelete = React.useCallback(async () => {
-    if (!expense || !user?.uid) return;
-    setDeleting(true);
+  const isPending = expense?.syncStatus === 'PENDING';
+  const isFailed = expense?.syncStatus === 'FAILED';
+
+  React.useEffect(() => {
+    if (!expenseId || (!isPending && !isFailed)) {
+      setQueueError(null);
+      return;
+    }
+    try {
+      const queueItem = queueRepository().getQueueItemForExpense(expenseId);
+      setQueueError(queueItem && queueItem.lastError ? queueItem.lastError : null);
+    } catch (_err) {
+      setQueueError(null);
+    }
+  }, [expenseId, isPending, isFailed]);
+
+  const handleConfirmAction = React.useCallback(async () => {
+    if (!expense || !confirmMode) return;
+    setActionBusy(true);
     setErrorMsg(null);
+
+    if (confirmMode === 'DISCARD') {
+      try {
+        const queueRepo = queueRepository();
+        const res = queueRepo.discardOfflineExpense(expenseId);
+        const targetGroupId = res.groupId || groupId;
+        if (targetGroupId) {
+          dispatch(
+            setGroupExpenses({
+              groupId: targetGroupId,
+              expenses: cacheRepository().getAllActiveExpenses(targetGroupId),
+            })
+          );
+        }
+        const counts = queueRepo.hasUnsyncedItems();
+        const pendingCount = Number(counts.pendingCount || 0);
+        const failedCount = Number(counts.failedCount || 0);
+        const remainingFailed = queueRepo
+          .getPendingQueueItems({ includeFailed: true })
+          .filter((item) => item.status === 'FAILED');
+        dispatch(
+          setSyncStatus({
+            status: failedCount > 0 ? 'ERROR' : 'IDLE',
+            pendingCount,
+            failedCount,
+            lastError: remainingFailed.length > 0 ? remainingFailed[0].lastError || null : null,
+          })
+        );
+        setConfirmMode(null);
+        setActionBusy(false);
+        navigation.goBack();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setConfirmMode(null);
+        setActionBusy(false);
+      }
+      return;
+    }
+
+    if (!user?.uid) {
+      setConfirmMode(null);
+      setActionBusy(false);
+      return;
+    }
+
     try {
       await softDeleteExpense({
         groupId,
@@ -66,15 +133,35 @@ function ExpenseDetailScreen({ navigation, route }) {
         isOnline,
         dispatch,
       });
-      setConfirmDelete(false);
-      setDeleting(false);
+      setConfirmMode(null);
+      setActionBusy(false);
       navigation.goBack();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-      setConfirmDelete(false);
-      setDeleting(false);
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost. Deleting expenses requires an online connection.'
+        )
+      );
+      setConfirmMode(null);
+      setActionBusy(false);
     }
-  }, [expense, user?.uid, groupId, expenseId, isAdmin, removedSet, isOnline, dispatch, navigation]);
+  }, [
+    expense,
+    confirmMode,
+    expenseId,
+    groupId,
+    dispatch,
+    navigation,
+    user?.uid,
+    isAdmin,
+    removedSet,
+    isOnline,
+    reportNetworkFailure,
+  ]);
 
   if (!expense || expense.deletedAt != null) {
     return (
@@ -91,12 +178,11 @@ function ExpenseDetailScreen({ navigation, route }) {
   }
 
   const isArchived = group?.status === 'ARCHIVED';
-  const isPending = expense.syncStatus === 'PENDING';
-  const isFailed = expense.syncStatus === 'FAILED';
   const locked = isExpenseLocked(expense, removedSet);
   const hasPermission = expense.createdByUid === user?.uid || isAdmin;
   const canEdit = hasPermission && !isArchived && isOnline && !isPending && !isFailed;
   const canDelete = canEdit && !locked;
+  const canDiscard = isFailed || isPending;
 
   const payerMember = membersById[expense.paidByMemberId];
   const splitEntries = Object.entries(expense.splits || {});
@@ -221,6 +307,51 @@ function ExpenseDetailScreen({ navigation, route }) {
         ) : null}
       </View>
 
+      {isFailed || isPending ? (
+        <View
+          style={[
+            styles.lockBanner,
+            {
+              backgroundColor: colors.cardBg,
+              borderColor: isFailed ? colors.danger : colors.warning,
+              padding: spacing.md,
+              marginBottom: spacing.md,
+            },
+          ]}
+        >
+          <MaterialCommunityIcons
+            name={isFailed ? 'alert-circle-outline' : 'cloud-upload-outline'}
+            size={18}
+            color={isFailed ? colors.danger : colors.warning}
+          />
+          <View style={{ flex: 1 }}>
+            <Text
+              style={{
+                color: isFailed ? colors.danger : colors.warning,
+                fontFamily: typography.fontFamily.semiBold,
+                fontSize: typography.caption.fontSize,
+              }}
+            >
+              {isFailed ? 'Sync failed' : 'Unsynced offline expense'}
+            </Text>
+            <Text
+              style={{
+                color: colors.textSecondary,
+                fontFamily: typography.fontFamily.regular,
+                fontSize: typography.sizes.xs,
+                marginTop: 2,
+              }}
+            >
+              {queueError
+                ? `Reason: ${queueError}`
+                : isFailed
+                  ? 'This expense could not sync to the cloud. You can retry from the sync banner or discard it.'
+                  : 'Saved locally on this device. It will sync automatically online, or you can discard it.'}
+            </Text>
+          </View>
+        </View>
+      ) : null}
+
       {locked ? (
         <View
           style={[
@@ -342,7 +473,7 @@ function ExpenseDetailScreen({ navigation, route }) {
 
           <Pressable
             disabled={!canDelete}
-            onPress={() => setConfirmDelete(true)}
+            onPress={() => setConfirmMode('DELETE')}
             style={({ pressed }) => [
               styles.actionBtn,
               styles.deleteBtn,
@@ -381,20 +512,54 @@ function ExpenseDetailScreen({ navigation, route }) {
           }}
         >
           {isPending || isFailed
-            ? 'Sync this offline expense before editing or deleting it.'
+            ? 'Sync this offline expense before editing or deleting it, or discard it below.'
             : 'Editing and deleting expenses require an online connection.'}
         </Text>
       ) : null}
 
+      {canDiscard ? (
+        <Pressable
+          onPress={() => setConfirmMode('DISCARD')}
+          style={({ pressed }) => [
+            styles.discardBtn,
+            {
+              backgroundColor: colors.cardBg,
+              borderColor: colors.danger,
+              marginTop: spacing.md,
+              opacity: pressed ? 0.85 : 1,
+            },
+          ]}
+        >
+          <MaterialCommunityIcons name="trash-can-outline" size={18} color={colors.danger} />
+          <Text
+            style={{
+              color: colors.danger,
+              fontFamily: typography.fontFamily.semiBold,
+              fontSize: typography.body.fontSize,
+            }}
+          >
+            Discard Unsynced Expense
+          </Text>
+        </Pressable>
+      ) : null}
+
       <ConfirmModal
-        visible={confirmDelete}
+        visible={Boolean(confirmMode)}
         destructive
-        loading={deleting}
-        title="Delete this expense?"
-        message="This soft-deletes the expense and updates all member balances."
-        confirmLabel="Delete"
-        onCancel={() => setConfirmDelete(false)}
-        onConfirm={handleDelete}
+        loading={actionBusy}
+        title={
+          confirmMode === 'DISCARD'
+            ? 'Discard unsynced expense?'
+            : 'Delete this expense?'
+        }
+        message={
+          confirmMode === 'DISCARD'
+            ? 'This permanently removes this unsynced local expense from your device and updates group balances.'
+            : 'This soft-deletes the expense and updates all member balances.'
+        }
+        confirmLabel={confirmMode === 'DISCARD' ? 'Discard' : 'Delete'}
+        onCancel={() => setConfirmMode(null)}
+        onConfirm={handleConfirmAction}
       />
     </ScreenShell>
   );
@@ -450,6 +615,15 @@ const styles = StyleSheet.create({
   },
   deleteBtn: {
     borderWidth: 1,
+  },
+  discardBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 46,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 8,
   },
 });
 

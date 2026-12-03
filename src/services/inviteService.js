@@ -62,6 +62,21 @@ function toEpochMillis(value) {
   return NaN;
 }
 
+function isPermissionDeniedError(err) {
+  if (!err) {
+    return false;
+  }
+  const code =
+    typeof err === 'object' && err.code !== undefined && err.code !== null
+      ? String(err.code).toLowerCase()
+      : '';
+  if (code === 'permission-denied' || code === 'firestore/permission-denied') {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /permission[-_ ]denied|missing or insufficient permissions/i.test(msg);
+}
+
 /**
  * Create an Invite service with injectable Firestore, clock, and crypto dependencies.
  * @param {object} [deps]
@@ -256,7 +271,7 @@ function createInviteService(deps = {}) {
     return { groupId: gid, codeHash: hash, revokedAt: now };
   }
 
-  async function redeemInviteCode({ rawCode, userUid, userDisplayName }) {
+  async function redeemInviteCode({ rawCode, userUid, userDisplayName, joinedGroupIds }) {
     const normalizedCode = normalizeInviteCode(rawCode);
     const uid = assertNonEmptyString(userUid, 'userUid');
     const displayName = assertNonEmptyString(userDisplayName, 'userDisplayName');
@@ -286,18 +301,11 @@ function createInviteService(deps = {}) {
     }
 
     const gid = assertNonEmptyString(inviteData.groupId, 'invite.groupId');
-    const groupRef = fb.doc(db, 'groups', gid);
-    const groupData = await readExistingDoc(fb, groupRef);
-    if (!groupData) {
-      throw new Error('Target group no longer exists');
-    }
-    if (groupData.status !== 'ACTIVE') {
-      throw new Error('Cannot join an archived group');
-    }
-    if (Array.isArray(groupData.memberUserIds) && groupData.memberUserIds.includes(uid)) {
+    if (Array.isArray(joinedGroupIds) && joinedGroupIds.includes(gid)) {
       throw new Error('You are already a member of this group');
     }
 
+    const groupRef = fb.doc(db, 'groups', gid);
     const claimMemberId =
       typeof inviteData.claimMemberId === 'string' && inviteData.claimMemberId.trim().length > 0
         ? inviteData.claimMemberId.trim()
@@ -327,18 +335,6 @@ function createInviteService(deps = {}) {
     let claimedGuest;
     if (claimMemberId !== null) {
       const guestRef = fb.doc(db, 'groups', gid, 'members', claimMemberId);
-      const guestData = await readExistingDoc(fb, guestRef);
-      if (!guestData) {
-        throw new Error('Guest member to claim no longer exists');
-      }
-      if (
-        guestData.type !== 'GUEST' ||
-        guestData.status !== 'ACTIVE' ||
-        guestData.userId != null
-      ) {
-        throw new Error('Guest member is no longer claimable');
-      }
-
       batch.update(guestRef, {
         type: 'REGISTERED',
         userId: uid,
@@ -350,14 +346,6 @@ function createInviteService(deps = {}) {
       claimedGuest = true;
     } else {
       const memberRef = fb.doc(db, 'groups', gid, 'members', uid);
-      const existingMember = await readExistingDoc(fb, memberRef);
-      if (existingMember) {
-        if (existingMember.status === 'ACTIVE') {
-          throw new Error('You are already a member of this group');
-        }
-        throw new Error('Previously removed members cannot rejoin with a standard invite');
-      }
-
       batch.set(memberRef, {
         id: uid,
         groupId: gid,
@@ -375,7 +363,17 @@ function createInviteService(deps = {}) {
       claimedGuest = false;
     }
 
-    await batch.commit();
+    try {
+      await batch.commit();
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        throw new Error(
+          'Unable to join group. The group may be archived, the guest slot may already be claimed, or you may already/previously be a member.'
+        );
+      }
+      throw err;
+    }
+
     return {
       groupId: gid,
       memberId,

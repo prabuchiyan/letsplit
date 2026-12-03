@@ -2281,6 +2281,100 @@ async function main() {
     unsub2();
   });
 
+  await runTest('startGroupDeltaSync prunes stale groups from SQLite and Redux on removal/leave/deletion without resurrecting on reboot', async () => {
+    const db = createInMemorySqliteDb();
+    initDatabase(db);
+    const cache = cacheRepository(db);
+    const { store, firestoreClient, triggerSnapshotNotify } = createMockFirestore();
+
+    seedActiveGroup(store, 'grp_keep');
+    seedActiveGroup(store, 'grp_leave', { name: 'Leaving Soon' });
+    store.expenses.set('grp_leave/exp_l1', {
+      id: 'exp_l1',
+      groupId: 'grp_leave',
+      description: 'Old Expense',
+      amountPaise: 4000,
+      paidByMemberId: 'uid_alice',
+      splitType: 'EQUAL',
+      participantMemberIds: ['uid_alice', 'uid_bob'],
+      splits: { uid_alice: 2000, uid_bob: 2000 },
+      expenseDate: '2026-12-02',
+      createdByUid: 'uid_alice',
+      updatedByUid: 'uid_alice',
+      version: 1,
+      createdAt: '2026-12-02T10:00:00Z',
+      updatedAt: '2026-12-02T10:00:00Z',
+      deletedAt: null,
+    });
+    store.settlements.set('grp_leave/set_l1', {
+      id: 'set_l1',
+      groupId: 'grp_leave',
+      fromMemberId: 'uid_bob',
+      toMemberId: 'uid_alice',
+      amountPaise: 2000,
+      settlementDate: '2026-12-02',
+      createdByUid: 'uid_bob',
+      updatedByUid: 'uid_bob',
+      version: 1,
+      createdAt: '2026-12-02T10:05:00Z',
+      updatedAt: '2026-12-02T10:05:00Z',
+      deletedAt: null,
+    });
+
+    const reduxStore = createAppStore();
+    const unsub1 = startGroupDeltaSync({
+      uid: 'uid_bob',
+      dbClient: db,
+      dispatch: reduxStore.dispatch,
+      firestoreClient,
+    });
+
+    assert.deepStrictEqual(
+      cache.getGroups().map((g) => g.id).sort(),
+      ['grp_keep', 'grp_leave']
+    );
+    assert.strictEqual(reduxStore.getState().ledger.expensesByGroupId.grp_leave.length, 1);
+    assert.strictEqual(reduxStore.getState().ledger.settlementsByGroupId.grp_leave.length, 1);
+
+    // Simulate Bob leaving / being removed from grp_leave on Firestore
+    store.groups.get('grp_leave').memberUserIds = ['uid_alice'];
+    triggerSnapshotNotify();
+
+    assert.deepStrictEqual(
+      cache.getGroups().map((g) => g.id),
+      ['grp_keep']
+    );
+    assert.strictEqual(cache.getGroupMembers('grp_leave').length, 0);
+    assert.strictEqual(cache.getAllActiveExpenses('grp_leave').length, 0);
+    assert.strictEqual(cache.getAllActiveSettlements('grp_leave').length, 0);
+    assert.strictEqual(cache.getSyncMeta('grp_leave'), null);
+
+    // Redux state (including ledgerSlice via removeGroup extraReducer) is pruned too
+    assert.deepStrictEqual(
+      reduxStore.getState().groups.items.map((g) => g.id),
+      ['grp_keep']
+    );
+    assert.strictEqual(reduxStore.getState().groups.membersByGroupId.grp_leave, undefined);
+    assert.strictEqual(reduxStore.getState().ledger.expensesByGroupId.grp_leave, undefined);
+    assert.strictEqual(reduxStore.getState().ledger.settlementsByGroupId.grp_leave, undefined);
+    unsub1();
+
+    // Reboot simulation: fresh Redux store hydrating from SQLite must NOT resurrect grp_leave
+    const rebootStore = createAppStore();
+    const unsub2 = startGroupDeltaSync({
+      uid: 'uid_bob',
+      dbClient: db,
+      dispatch: rebootStore.dispatch,
+      firestoreClient,
+    });
+    assert.deepStrictEqual(
+      rebootStore.getState().groups.items.map((g) => g.id),
+      ['grp_keep']
+    );
+    assert.strictEqual(rebootStore.getState().ledger.expensesByGroupId.grp_leave, undefined);
+    unsub2();
+  });
+
   console.log('\nAll sync, conflict, settlement, and export tests passed!');
 }
 

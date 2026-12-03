@@ -11,13 +11,15 @@ const {
   setGroupArchiveStatus,
   deleteGroupAsSoleAdmin,
 } = require('../../services/groupService');
+const { cacheRepository } = require('../../database/cacheRepository');
 const { upsertGroup, removeGroup } = require('../../redux/slices/groupsSlice');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 const { isGroupAdminForUid } = require('../shared/groupHelpers');
 
 function GroupSettingsScreen({ navigation, route }) {
   const { groupId } = route?.params || {};
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const dispatch = useDispatch();
 
   const user = useSelector((state) => state.auth?.user);
@@ -90,6 +92,7 @@ function GroupSettingsScreen({ navigation, route }) {
           expenses: expenses.filter((e) => e && e.deletedAt == null),
           settlements: settlements.filter((s) => s && s.deletedAt == null),
         });
+        cacheRepository().removeGroupCache(groupId, { forceClearQueue: true });
         setConfirmMode(null);
         setBusy(false);
         dispatch(removeGroup(groupId));
@@ -97,7 +100,15 @@ function GroupSettingsScreen({ navigation, route }) {
         return;
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost. Group settings changes require an online connection.'
+        )
+      );
       setConfirmMode(null);
     } finally {
       setBusy(false);
@@ -114,6 +125,7 @@ function GroupSettingsScreen({ navigation, route }) {
     expenses,
     settlements,
     navigation,
+    reportNetworkFailure,
   ]);
 
   if (!group) {

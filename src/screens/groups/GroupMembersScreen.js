@@ -27,7 +27,9 @@ const {
   listGroupInvites,
   revokeGroupInvite,
 } = require('../../services/inviteService');
+const { cacheRepository } = require('../../database/cacheRepository');
 const { removeGroup, setGroupMembers } = require('../../redux/slices/groupsSlice');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 const {
   findMemberForUid,
   isGroupAdminForUid,
@@ -37,7 +39,7 @@ const {
 function GroupMembersScreen({ navigation, route }) {
   const { groupId } = route?.params || {};
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const dispatch = useDispatch();
 
   const user = useSelector((state) => state.auth?.user);
@@ -70,6 +72,14 @@ function GroupMembersScreen({ navigation, route }) {
   const [confirmState, setConfirmState] = React.useState(null);
   const [errorMsg, setErrorMsg] = React.useState(null);
   const [infoMsg, setInfoMsg] = React.useState(null);
+
+  const isMountedRef = React.useRef(true);
+  React.useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const isArchived = group?.status === 'ARCHIVED';
   const currentMember = React.useMemo(
@@ -115,13 +125,20 @@ function GroupMembersScreen({ navigation, route }) {
     setLoadingInvites(true);
     try {
       const list = await listGroupInvites(groupId);
-      setInvites(list);
-    } catch (_err) {
+      if (isMountedRef.current) {
+        setInvites(list);
+      }
+    } catch (err) {
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
       // Ignore silent invite refresh error when offline or unavailable.
     } finally {
-      setLoadingInvites(false);
+      if (isMountedRef.current) {
+        setLoadingInvites(false);
+      }
     }
-  }, [groupId, isAdmin, isOnline]);
+  }, [groupId, isAdmin, isOnline, reportNetworkFailure]);
 
   React.useEffect(() => {
     loadInvites();
@@ -153,11 +170,26 @@ function GroupMembersScreen({ navigation, route }) {
       setGuestName('');
       setInfoMsg(`Added guest "${trimmed}".`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(err, 'Connection lost. Adding a guest requires an online connection.')
+      );
     } finally {
       setAddingGuest(false);
     }
-  }, [isOnline, isArchived, isAdmin, guestName, groupId, user?.uid, members, dispatch]);
+  }, [
+    isOnline,
+    isArchived,
+    isAdmin,
+    guestName,
+    groupId,
+    user?.uid,
+    members,
+    dispatch,
+    reportNetworkFailure,
+  ]);
 
   const handleCreateInvite = React.useCallback(async () => {
     if (!isOnline || isArchived || !isAdmin || !group) return;
@@ -182,7 +214,15 @@ function GroupMembersScreen({ navigation, route }) {
       setClaimMemberId(null);
       await loadInvites();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost. Creating an invite requires an online connection.'
+        )
+      );
     } finally {
       setCreatingInvite(false);
     }
@@ -196,6 +236,7 @@ function GroupMembersScreen({ navigation, route }) {
     inviteLabel,
     claimMemberId,
     loadInvites,
+    reportNetworkFailure,
   ]);
 
   const handleShareInvite = React.useCallback(async () => {
@@ -246,6 +287,7 @@ function GroupMembersScreen({ navigation, route }) {
           expenses,
           settlements,
         });
+        cacheRepository().removeGroupCache(groupId, { forceClearQueue: true });
         setConfirmState(null);
         setBusyAction(false);
         dispatch(removeGroup(groupId));
@@ -261,7 +303,12 @@ function GroupMembersScreen({ navigation, route }) {
       }
       setConfirmState(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(err, 'Connection lost. Please reconnect and try again.')
+      );
       setConfirmState(null);
     } finally {
       setBusyAction(false);
@@ -278,6 +325,7 @@ function GroupMembersScreen({ navigation, route }) {
     dispatch,
     navigation,
     loadInvites,
+    reportNetworkFailure,
   ]);
 
   const myMemberId = currentMember ? currentMember.id ?? currentMember.memberId : user?.uid;
@@ -687,12 +735,14 @@ function GroupMembersScreen({ navigation, route }) {
 
             <View style={[styles.targetWrap, { gap: spacing.xs, marginBottom: spacing.md }]}>
               <Pressable
+                disabled={!isOnline || isArchived || creatingInvite}
                 onPress={() => setClaimMemberId(null)}
                 style={[
                   styles.targetChip,
                   {
                     backgroundColor: claimMemberId === null ? colors.primary : colors.bg,
                     borderColor: claimMemberId === null ? colors.primary : colors.border,
+                    opacity: !isOnline || isArchived || creatingInvite ? 0.5 : 1,
                   },
                 ]}
               >
@@ -712,12 +762,14 @@ function GroupMembersScreen({ navigation, route }) {
                 return (
                   <Pressable
                     key={guest.id}
+                    disabled={!isOnline || isArchived || creatingInvite}
                     onPress={() => setClaimMemberId(guest.id)}
                     style={[
                       styles.targetChip,
                       {
                         backgroundColor: selected ? colors.primary : colors.bg,
                         borderColor: selected ? colors.primary : colors.border,
+                        opacity: !isOnline || isArchived || creatingInvite ? 0.5 : 1,
                       },
                     ]}
                   >

@@ -29,7 +29,13 @@ function cloneValue(value) {
   return out;
 }
 
-function createMockFirestore() {
+function createPermissionDeniedError(message = 'Missing or insufficient permissions.') {
+  const err = new Error(message);
+  err.code = 'permission-denied';
+  return err;
+}
+
+function createMockFirestore({ actingUid = null } = {}) {
   const store = {
     groups: new Map(),
     members: new Map(),
@@ -39,6 +45,8 @@ function createMockFirestore() {
     settlements: new Map(),
   };
 
+  let currentActingUid = actingUid;
+  const readLog = [];
   let timestampSeq = 0;
 
   function resolveCollectionStore(segments) {
@@ -139,6 +147,36 @@ function createMockFirestore() {
       return { colRef, constraints };
     },
     async getDoc(docRef) {
+      readLog.push(docRef.path);
+      if (currentActingUid) {
+        if (docRef.segments.length === 2 && docRef.segments[0] === 'groups') {
+          const group = store.groups.get(docRef.segments[1]);
+          if (
+            !group ||
+            !Array.isArray(group.memberUserIds) ||
+            !group.memberUserIds.includes(currentActingUid)
+          ) {
+            throw createPermissionDeniedError(
+              `permission-denied: Cannot read ${docRef.path} before joining`
+            );
+          }
+        } else if (
+          docRef.segments.length === 4 &&
+          docRef.segments[0] === 'groups' &&
+          docRef.segments[2] === 'members'
+        ) {
+          const group = store.groups.get(docRef.segments[1]);
+          if (
+            !group ||
+            !Array.isArray(group.memberUserIds) ||
+            !group.memberUserIds.includes(currentActingUid)
+          ) {
+            throw createPermissionDeniedError(
+              `permission-denied: Cannot read ${docRef.path} before joining`
+            );
+          }
+        }
+      }
       const { map, key } = resolveCollectionStore(docRef.segments);
       const data = map.get(key);
       return {
@@ -227,6 +265,62 @@ function createMockFirestore() {
             groupInvites: new Map([...store.groupInvites.entries()].map(([k, v]) => [k, cloneValue(v)])),
           };
           try {
+            // Simulate Firestore Rules enforcement on atomic invite-join batches
+            const joinGroupOp = ops.find(
+              (op) =>
+                op.type === 'update' &&
+                op.docRef.segments.length === 2 &&
+                op.docRef.segments[0] === 'groups' &&
+                op.data &&
+                op.data.lastJoinInviteHash !== undefined
+            );
+            if (joinGroupOp) {
+              const gid = joinGroupOp.docRef.segments[1];
+              const prevGroup = snapshot.groups.get(gid);
+              const inviteOp = ops.find(
+                (op) =>
+                  op.type === 'update' &&
+                  op.docRef.segments.length === 2 &&
+                  op.docRef.segments[0] === 'invites'
+              );
+              const joiningUid = inviteOp && inviteOp.data ? inviteOp.data.lastRedeemedByUid : null;
+              if (!prevGroup || prevGroup.status !== 'ACTIVE') {
+                throw createPermissionDeniedError('permission-denied: group is not ACTIVE');
+              }
+              if (
+                joiningUid &&
+                Array.isArray(prevGroup.memberUserIds) &&
+                prevGroup.memberUserIds.includes(joiningUid)
+              ) {
+                throw createPermissionDeniedError('permission-denied: already a member');
+              }
+
+              const memberOp = ops.find(
+                (op) =>
+                  op.docRef.segments.length === 4 &&
+                  op.docRef.segments[0] === 'groups' &&
+                  op.docRef.segments[2] === 'members'
+              );
+              if (memberOp) {
+                const memberKey = `${gid}/${memberOp.docRef.segments[3]}`;
+                const existingMember = snapshot.members.get(memberKey);
+                if (memberOp.type === 'update') {
+                  if (
+                    !existingMember ||
+                    existingMember.type !== 'GUEST' ||
+                    existingMember.status !== 'ACTIVE' ||
+                    existingMember.userId != null
+                  ) {
+                    throw createPermissionDeniedError('permission-denied: guest is not claimable');
+                  }
+                } else if (memberOp.type === 'set' && existingMember) {
+                  throw createPermissionDeniedError(
+                    'permission-denied: existing or removed member doc cannot rejoin'
+                  );
+                }
+              }
+            }
+
             for (const op of ops) {
               if (op.type === 'set') applySet(op.docRef, op.data);
               else if (op.type === 'update') applyUpdate(op.docRef, op.data);
@@ -266,7 +360,19 @@ function createMockFirestore() {
     },
   };
 
-  return { store, firestoreDeps };
+  return {
+    store,
+    firestoreDeps,
+    setActingUid(uid) {
+      currentActingUid = uid;
+    },
+    getReadLog() {
+      return [...readLog];
+    },
+    clearReadLog() {
+      readLog.length = 0;
+    },
+  };
 }
 
 function serializeStoreForLeakCheck(store) {
@@ -1312,6 +1418,188 @@ async function main() {
       assert.strictEqual(idx.queryScope, 'COLLECTION');
       assert.ok(Array.isArray(idx.fields) && idx.fields.length >= 2);
     }
+  });
+
+  await runTest('redeemInviteCode avoids forbidden pre-join group/member reads under strict Firestore read isolation', async () => {
+    const {
+      store,
+      firestoreDeps,
+      setActingUid,
+      getReadLog,
+      clearReadLog,
+    } = createMockFirestore();
+    let uuidSeq = 0;
+    let codeSeq = 0;
+    const codes = ['READ1111', 'READ2222', 'READ3333'];
+
+    const groupSvc = createGroupService({
+      ...firestoreDeps,
+      generateUuidV4: () => `iso_${++uuidSeq}`,
+    });
+    const inviteSvc = createInviteService({
+      ...firestoreDeps,
+      generateInviteCode: () => codes[codeSeq++],
+      now: () => Date.UTC(2026, 11, 2, 10, 0, 0),
+    });
+
+    const { group } = await groupSvc.createGroup({
+      name: 'Read Isolated Group',
+      description: '',
+      creatorUid: 'uid_alice',
+      creatorDisplayName: 'Alice',
+    });
+
+    const generalInv = await inviteSvc.createGroupInvite({
+      groupId: group.id,
+      groupName: group.name,
+      adminUid: 'uid_alice',
+      label: 'Standard',
+      claimMemberId: null,
+      maxUses: 3,
+      expiresInDays: 7,
+    });
+    const guest = await groupSvc.addGuestMember({
+      groupId: group.id,
+      displayName: 'Guest Priya',
+      adminUid: 'uid_alice',
+    });
+    const claimInv = await inviteSvc.createGroupInvite({
+      groupId: group.id,
+      groupName: group.name,
+      adminUid: 'uid_alice',
+      label: 'Claim Priya',
+      claimMemberId: guest.id,
+      maxUses: 1,
+      expiresInDays: 7,
+    });
+
+    // Enforce pre-join read isolation for uid_bob (not yet in memberUserIds)
+    setActingUid('uid_bob');
+    await assert.rejects(
+      () => firestoreDeps.getDoc(firestoreDeps.doc(firestoreDeps.db, 'groups', group.id)),
+      (err) => err.code === 'permission-denied'
+    );
+    await assert.rejects(
+      () =>
+        firestoreDeps.getDoc(
+          firestoreDeps.doc(firestoreDeps.db, 'groups', group.id, 'members', guest.id)
+        ),
+      (err) => err.code === 'permission-denied'
+    );
+
+    clearReadLog();
+    const standardJoin = await inviteSvc.redeemInviteCode({
+      rawCode: generalInv.rawCode,
+      userUid: 'uid_bob',
+      userDisplayName: 'Bob',
+      joinedGroupIds: [],
+    });
+    assert.deepStrictEqual(standardJoin, {
+      groupId: group.id,
+      memberId: 'uid_bob',
+      claimedGuest: false,
+    });
+    assert.deepStrictEqual(getReadLog(), [`invites/${generalInv.codeHash}`]);
+
+    // Enforce pre-join read isolation for uid_priya claiming guest slot
+    setActingUid('uid_priya');
+    clearReadLog();
+    const guestJoin = await inviteSvc.redeemInviteCode({
+      rawCode: claimInv.rawCode,
+      userUid: 'uid_priya',
+      userDisplayName: 'Priya Real',
+      joinedGroupIds: [],
+    });
+    assert.deepStrictEqual(guestJoin, {
+      groupId: group.id,
+      memberId: guest.id,
+      claimedGuest: true,
+    });
+    assert.deepStrictEqual(getReadLog(), [`invites/${claimInv.codeHash}`]);
+    assert.strictEqual(store.members.get(`${group.id}/${guest.id}`).userId, 'uid_priya');
+
+    // Caller-supplied joinedGroupIds fast-fails before committing
+    await assert.rejects(
+      () =>
+        inviteSvc.redeemInviteCode({
+          rawCode: generalInv.rawCode,
+          userUid: 'uid_bob',
+          userDisplayName: 'Bob',
+          joinedGroupIds: [group.id],
+        }),
+      (err) => err.message === 'You are already a member of this group'
+    );
+
+    // Previously removed standard member cannot rejoin via standard invite (rules deny overwrite)
+    setActingUid('uid_alice');
+    await groupSvc.leaveGroupVoluntarily({
+      groupId: group.id,
+      memberId: 'uid_bob',
+      uid: 'uid_bob',
+      memberNetBalancePaise: 0,
+    });
+    setActingUid('uid_bob');
+    await assert.rejects(
+      () =>
+        inviteSvc.redeemInviteCode({
+          rawCode: generalInv.rawCode,
+          userUid: 'uid_bob',
+          userDisplayName: 'Bob',
+          joinedGroupIds: [],
+        }),
+      /previously be a member/i
+    );
+
+    // Archived group rejection via batch.commit permission-denied translates cleanly
+    setActingUid('uid_alice');
+    const extraInv = await inviteSvc.createGroupInvite({
+      groupId: group.id,
+      groupName: group.name,
+      adminUid: 'uid_alice',
+      label: 'Before Archive',
+      claimMemberId: null,
+      maxUses: 2,
+      expiresInDays: 7,
+    });
+    await groupSvc.setGroupArchiveStatus({ groupId: group.id, status: 'ARCHIVED' });
+    setActingUid('uid_eve');
+    await assert.rejects(
+      () =>
+        inviteSvc.redeemInviteCode({
+          rawCode: extraInv.rawCode,
+          userUid: 'uid_eve',
+          userDisplayName: 'Eve',
+          joinedGroupIds: [],
+        }),
+      /Unable to join group.*archived/i
+    );
+
+    // Non-permission errors (e.g., unavailable) propagate unchanged
+    const offlineInviteSvc = createInviteService({
+      ...firestoreDeps,
+      writeBatch() {
+        return {
+          update() {},
+          set() {},
+          delete() {},
+          async commit() {
+            const err = new Error('Firestore backend unavailable');
+            err.code = 'unavailable';
+            throw err;
+          },
+        };
+      },
+    });
+    await assert.rejects(
+      () =>
+        offlineInviteSvc.redeemInviteCode({
+          rawCode: extraInv.rawCode,
+          userUid: 'uid_eve',
+          userDisplayName: 'Eve',
+          joinedGroupIds: [],
+        }),
+      (err) => err.code === 'unavailable'
+    );
   });
 
   console.log('\nAll groups and invites tests passed!');

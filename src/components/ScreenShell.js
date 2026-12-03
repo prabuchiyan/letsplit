@@ -229,7 +229,7 @@ function ScreenShell({
                     style={{
                       color: colors.textPrimary,
                       fontFamily: typography.fontFamily.heading,
-                      fontSize: typography.lg || 20,
+                      fontSize: typography.sizes?.lg || 20,
                       lineHeight: 26,
                     }}
                   >

@@ -14,6 +14,7 @@ const { useNetwork } = require('../../context/NetworkContext');
 const ScreenShell = require('../../components/ScreenShell');
 const { createGroup } = require('../../services/groupService');
 const { upsertGroup, setGroupMembers } = require('../../redux/slices/groupsSlice');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 const {
   normalizeGroupForRedux,
   normalizeMemberForRedux,
@@ -21,7 +22,7 @@ const {
 
 function CreateGroupScreen({ navigation }) {
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const dispatch = useDispatch();
   const user = useSelector((state) => state.auth?.user);
 
@@ -69,11 +70,19 @@ function CreateGroupScreen({ navigation }) {
       );
       navigation.replace('GroupDetail', { groupId: group.id });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost. Creating a group requires an online connection.'
+        )
+      );
     } finally {
       setSubmitting(false);
     }
-  }, [isOnline, name, description, user, dispatch, navigation]);
+  }, [isOnline, name, description, user, dispatch, navigation, reportNetworkFailure]);
 
   return (
     <ScreenShell

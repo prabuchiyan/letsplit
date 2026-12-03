@@ -1,4 +1,5 @@
 const { createSlice } = require('@reduxjs/toolkit');
+const { removeGroup } = require('./groupsSlice');
 
 const initialState = {
   expensesByGroupId: {},
@@ -79,12 +80,30 @@ const ledgerSlice = createSlice({
         true
       );
     },
+    clearGroupLedger(state, action) {
+      const groupId = action.payload;
+      if (!groupId) {
+        return;
+      }
+      delete state.expensesByGroupId[groupId];
+      delete state.settlementsByGroupId[groupId];
+    },
     clearLedgerState() {
       return {
         expensesByGroupId: {},
         settlementsByGroupId: {},
       };
     },
+  },
+  extraReducers: (builder) => {
+    builder.addCase(removeGroup, (state, action) => {
+      const groupId = action.payload;
+      if (!groupId) {
+        return;
+      }
+      delete state.expensesByGroupId[groupId];
+      delete state.settlementsByGroupId[groupId];
+    });
   },
 });
 

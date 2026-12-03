@@ -1274,3 +1274,189 @@ runTest('withTransactionSync returns undefined, rejects nested transactions, rol
   assert.strictEqual(db.getAllSync('SELECT COUNT(*) AS count FROM sync_queue')[0].count, 0);
   assert.strictEqual(db.getAllSync('SELECT COUNT(*) AS count FROM sync_meta')[0].count, 0);
 });
+
+runTest('queueRepository.discardOfflineExpense deletes FAILED/PENDING items from sync_queue and expenses and refuses SYNCED', () => {
+  const db = createInMemorySqliteDb();
+  initDatabase(db);
+  const cache = cacheRepository(db);
+  const queue = queueRepository(db);
+
+  cache.upsertGroups([{ id: 'grp_d1', name: 'Discard Group' }]);
+  cache.upsertExpenses([
+    {
+      id: 'exp_synced',
+      groupId: 'grp_d1',
+      description: 'Already Synced',
+      amountPaise: 10000,
+      paidByMemberId: 'mem_1',
+      splits: { mem_1: 10000 },
+      expenseDate: '2026-12-02',
+      syncStatus: 'SYNCED',
+    },
+    {
+      id: 'exp_failed',
+      groupId: 'grp_d1',
+      description: 'Failed Offline',
+      amountPaise: 25000,
+      paidByMemberId: 'mem_1',
+      splits: { mem_1: 25000 },
+      expenseDate: '2026-12-02',
+      syncStatus: 'PENDING',
+    },
+    {
+      id: 'exp_pending',
+      groupId: 'grp_d1',
+      description: 'Stuck Pending',
+      amountPaise: 15000,
+      paidByMemberId: 'mem_1',
+      splits: { mem_1: 15000 },
+      expenseDate: '2026-12-02',
+      syncStatus: 'PENDING',
+    },
+  ]);
+
+  const qFailed = queue.enqueuePendingExpense({
+    id: 'exp_failed',
+    groupId: 'grp_d1',
+    description: 'Failed Offline',
+    amountPaise: 25000,
+  });
+  queue.enqueuePendingExpense({
+    id: 'exp_pending',
+    groupId: 'grp_d1',
+    description: 'Stuck Pending',
+    amountPaise: 15000,
+  });
+  queue.markQueueItemStatus(qFailed.id, 'FAILED', 'Group archived');
+
+  assert.deepStrictEqual(queue.hasUnsyncedItems(), { pendingCount: 1, failedCount: 1 });
+
+  // Refuses SYNCED expenses
+  assert.throws(() => queue.discardOfflineExpense('exp_synced'), /already synced/i);
+  assert.throws(() => queue.discardOfflineExpense('missing_exp'), /not found/i);
+
+  // Discards FAILED expense via discardFailedExpense alias
+  const resFailed = queue.discardFailedExpense('exp_failed');
+  assert.deepStrictEqual(resFailed, {
+    expenseId: 'exp_failed',
+    groupId: 'grp_d1',
+    discarded: true,
+  });
+  assert.strictEqual(queue.getQueueItemForExpense('exp_failed'), null);
+  assert.deepStrictEqual(queue.hasUnsyncedItems(), { pendingCount: 1, failedCount: 0 });
+  assert.deepStrictEqual(
+    cache.getAllActiveExpenses('grp_d1').map((e) => e.id).sort(),
+    ['exp_pending', 'exp_synced']
+  );
+
+  // Discards PENDING expense
+  const resPending = queue.discardOfflineExpense('exp_pending');
+  assert.deepStrictEqual(resPending, {
+    expenseId: 'exp_pending',
+    groupId: 'grp_d1',
+    discarded: true,
+  });
+  assert.strictEqual(queue.getQueueItemForExpense('exp_pending'), null);
+  assert.deepStrictEqual(queue.hasUnsyncedItems(), { pendingCount: 0, failedCount: 0 });
+  assert.deepStrictEqual(
+    cache.getAllActiveExpenses('grp_d1').map((e) => e.id),
+    ['exp_synced']
+  );
+});
+
+runTest('cacheRepository.removeGroupCache prunes group data cleanly and preserves unsynced items unless forceClearQueue=true', () => {
+  const db = createInMemorySqliteDb();
+  initDatabase(db);
+  const cache = cacheRepository(db);
+  const queue = queueRepository(db);
+
+  cache.upsertGroups([
+    { id: 'grp_a', name: 'Group A' },
+    { id: 'grp_b', name: 'Group B' },
+  ]);
+  cache.upsertMembers('grp_a', [{ id: 'm_a1', displayName: 'Alice' }]);
+  cache.upsertMembers('grp_b', [{ id: 'm_b1', displayName: 'Bob' }]);
+  cache.upsertExpenses('grp_a', [
+    {
+      id: 'exp_a_synced',
+      description: 'Synced A',
+      amountPaise: 5000,
+      paidByMemberId: 'm_a1',
+      splits: { m_a1: 5000 },
+      expenseDate: '2026-12-02',
+      syncStatus: 'SYNCED',
+    },
+    {
+      id: 'exp_a_failed',
+      description: 'Failed A',
+      amountPaise: 8000,
+      paidByMemberId: 'm_a1',
+      splits: { m_a1: 8000 },
+      expenseDate: '2026-12-02',
+      syncStatus: 'PENDING',
+    },
+  ]);
+  cache.upsertExpenses('grp_b', [
+    {
+      id: 'exp_b_1',
+      description: 'Keep B',
+      amountPaise: 9000,
+      paidByMemberId: 'm_b1',
+      splits: { m_b1: 9000 },
+      expenseDate: '2026-12-02',
+      syncStatus: 'SYNCED',
+    },
+  ]);
+  cache.upsertSettlements('grp_a', [
+    {
+      id: 'set_a_1',
+      fromMemberId: 'm_a1',
+      toMemberId: 'm_a2',
+      amountPaise: 1000,
+      settlementDate: '2026-12-02',
+    },
+  ]);
+  cache.setSyncMeta('grp_a', { lastExpensesSyncAt: '2026-12-02T10:00:00Z' });
+  cache.setSyncMeta('grp_b', { lastExpensesSyncAt: '2026-12-02T10:00:00Z' });
+
+  const qFail = queue.enqueuePendingExpense({
+    id: 'exp_a_failed',
+    groupId: 'grp_a',
+    description: 'Failed A',
+    amountPaise: 8000,
+  });
+  queue.markQueueItemStatus(qFail.id, 'FAILED', 'Removed from group');
+
+  // Default forceClearQueue=false preserves FAILED expense + queue row
+  const partialRes = cache.removeGroupCache('grp_a');
+  assert.deepStrictEqual(partialRes, {
+    groupId: 'grp_a',
+    removed: true,
+    preservedQueueCount: 1,
+  });
+  assert.deepStrictEqual(
+    cache.getGroups().map((g) => g.id),
+    ['grp_b']
+  );
+  assert.strictEqual(cache.getGroupMembers('grp_a').length, 0);
+  assert.strictEqual(cache.getAllActiveSettlements('grp_a').length, 0);
+  assert.strictEqual(cache.getSyncMeta('grp_a'), null);
+  assert.deepStrictEqual(
+    cache.getAllActiveExpenses('grp_a').map((e) => e.id),
+    ['exp_a_failed']
+  );
+  assert.strictEqual(queue.hasUnsyncedItems().failedCount, 1);
+
+  // forceClearQueue=true wipes remaining unsynced rows for grp_a without touching grp_b
+  const fullRes = cache.removeGroupCache('grp_a', { forceClearQueue: true });
+  assert.deepStrictEqual(fullRes, {
+    groupId: 'grp_a',
+    removed: true,
+    preservedQueueCount: 0,
+  });
+  assert.strictEqual(cache.getAllActiveExpenses('grp_a').length, 0);
+  assert.deepStrictEqual(queue.hasUnsyncedItems(), { pendingCount: 0, failedCount: 0 });
+  assert.strictEqual(cache.getAllActiveExpenses('grp_b').length, 1);
+  assert.strictEqual(cache.getGroupMembers('grp_b').length, 1);
+  assert.notStrictEqual(cache.getSyncMeta('grp_b'), null);
+});

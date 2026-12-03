@@ -18,6 +18,7 @@ const {
 } = require('../../calculations/money');
 const { formatIsoDate } = require('../../utils/dateUtils');
 const { recordSettlement } = require('../../services/settlementService');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 const { getRemovedMemberSet } = require('../shared/groupHelpers');
 
 function RecordSettlementScreen({ navigation, route }) {
@@ -29,7 +30,7 @@ function RecordSettlementScreen({ navigation, route }) {
   } = route?.params || {};
 
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const dispatch = useDispatch();
 
   const user = useSelector((state) => state.auth?.user);
@@ -119,7 +120,15 @@ function RecordSettlementScreen({ navigation, route }) {
       });
       navigation.goBack();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost. Recording a settlement requires an online connection.'
+        )
+      );
     } finally {
       setSubmitting(false);
     }
@@ -136,6 +145,7 @@ function RecordSettlementScreen({ navigation, route }) {
     dispatch,
     removedSet,
     navigation,
+    reportNetworkFailure,
   ]);
 
   return (

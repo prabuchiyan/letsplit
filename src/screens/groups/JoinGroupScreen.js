@@ -13,11 +13,13 @@ const { useTheme } = require('../../context/ThemeContext');
 const { useNetwork } = require('../../context/NetworkContext');
 const ScreenShell = require('../../components/ScreenShell');
 const { normalizeInviteCode, redeemInviteCode } = require('../../services/inviteService');
+const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 
 function JoinGroupScreen({ navigation }) {
   const { colors, spacing, typography } = useTheme();
-  const { isOnline } = useNetwork();
+  const { isOnline, reportNetworkFailure } = useNetwork();
   const user = useSelector((state) => state.auth?.user);
+  const groups = useSelector((state) => state.groups?.items || []);
 
   const [rawCode, setRawCode] = React.useState('');
   const [submitting, setSubmitting] = React.useState(false);
@@ -53,14 +55,23 @@ function JoinGroupScreen({ navigation }) {
         rawCode: normalized,
         userUid: user.uid,
         userDisplayName,
+        joinedGroupIds: groups.map((g) => g && g.id).filter(Boolean),
       });
       setJoinResult(result);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (isConnectivityError(err)) {
+        reportNetworkFailure();
+      }
+      setErrorMsg(
+        formatMutationError(
+          err,
+          'Connection lost. Joining a group requires an online connection.'
+        )
+      );
     } finally {
       setSubmitting(false);
     }
-  }, [isOnline, rawCode, user]);
+  }, [isOnline, rawCode, user, groups, reportNetworkFailure]);
 
   return (
     <ScreenShell

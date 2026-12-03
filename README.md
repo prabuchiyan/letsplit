@@ -33,7 +33,7 @@ Designed for small private and family groups (2–10 users) to track shared expe
   - Creating a new expense offline writes to local SQLite (`sync_status = 'PENDING'`) and `sync_queue`, updates balances immediately, and flushes idempotently on reconnect (`PENDING` / `SYNCED` / `FAILED`).
   - Editing/deleting existing expenses and recording settlements require connectivity and enforce optimistic `version` conflict checks (`ConflictError`) plus removed-member financial locks.
   - Logout safety (`checkLogoutSafety` / `logoutUser`) prevents silently discarding unsynced offline expenses.
-- **CSV & JSON Backups:** Export per-group **Expenses CSV**, **Expense Shares CSV**, **Settlements CSV**, **Balances CSV**, or a **Full JSON Backup** (`letsplit-group-backup-v1`) directly from `Profile -> Data Export`.
+- **CSV & JSON Backups:** Export per-group **Expenses CSV**, **Expense Shares CSV**, **Settlements CSV**, **Balances CSV**, or a **Full JSON Backup** (`letsplit-group-backup-v1`) directly from `Profile -> Export Group Data (CSV / JSON)` (or `Group Settings -> Export Group Data (CSV / JSON)`).
 
 ---
 
