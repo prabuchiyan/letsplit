@@ -4,6 +4,8 @@ node_modules/
 *.jks
 *.keystore
 *.apk
+!android/app/src/apk/
+!android/app/src/apk/*.apk
 *.aab
 android/keystore.properties
 android/local.properties
