@@ -1,9 +1,10 @@
 const React = require('react');
-const { View, Text, Pressable, BackHandler, StyleSheet } = require('react-native');
+const { View, Text, Pressable, BackHandler, Platform, StyleSheet } = require('react-native');
 const { useSafeAreaInsets } = require('react-native-safe-area-context');
 const { useFocusEffect } = require('@react-navigation/native');
 const { MaterialCommunityIcons } = require('@expo/vector-icons');
 const { useTheme } = require('../context/ThemeContext');
+const { subscribeHardwareBack } = require('../utils/platformHelpers');
 const DashboardScreen = require('../screens/main/DashboardScreen');
 const GroupsScreen = require('../screens/main/GroupsScreen');
 const ActivityScreen = require('../screens/main/ActivityScreen');
@@ -56,14 +57,17 @@ function MainTabs({ navigation, route, tabScreens }) {
 
   useFocusEffect(
     React.useCallback(() => {
-      const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-        if (activeTab !== 'Dashboard') {
-          setActiveTab('Dashboard');
-          return true;
-        }
-        return false;
+      return subscribeHardwareBack({
+        Platform,
+        BackHandler,
+        onBack: () => {
+          if (activeTab !== 'Dashboard') {
+            setActiveTab('Dashboard');
+            return true;
+          }
+          return false;
+        },
       });
-      return () => subscription.remove();
     }, [activeTab])
   );
 

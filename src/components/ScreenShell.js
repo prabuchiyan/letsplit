@@ -13,6 +13,7 @@ const { SafeAreaView } = require('react-native-safe-area-context');
 const { NavigationContext } = require('@react-navigation/native');
 const { MaterialCommunityIcons } = require('@expo/vector-icons');
 const { useTheme } = require('../context/ThemeContext');
+const { getShellWebContainerStyle } = require('../utils/platformHelpers');
 const OfflineSyncBanner = require('./OfflineSyncBanner');
 
 /**
@@ -58,6 +59,8 @@ function ScreenShell({
 
   const errorMessage =
     error instanceof Error ? error.message : typeof error === 'string' ? error : null;
+  const isWeb = Platform.OS === 'web';
+  const webContainerStyle = getShellWebContainerStyle(Platform.OS);
 
   const hasHeader = Boolean(title || subtitle || shouldShowBack || headerLeft || rightAction);
 
@@ -145,6 +148,7 @@ function ScreenShell({
           paddingTop: spacing.sm,
           paddingBottom: spacing.xl,
         },
+        webContainerStyle,
         contentContainerStyle,
       ]}
       keyboardShouldPersistTaps="handled"
@@ -162,6 +166,7 @@ function ScreenShell({
           paddingTop: spacing.sm,
           paddingBottom: spacing.lg,
         },
+        webContainerStyle,
         contentContainerStyle,
       ]}
     >
@@ -169,17 +174,18 @@ function ScreenShell({
     </View>
   );
 
-  const wrappedBody = keyboardAvoiding ? (
-    <KeyboardAvoidingView
-      style={styles.flex}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-      keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 12}
-    >
-      {mainContainer}
-    </KeyboardAvoidingView>
-  ) : (
-    mainContainer
-  );
+  const wrappedBody =
+    keyboardAvoiding && !isWeb ? (
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : 12}
+      >
+        {mainContainer}
+      </KeyboardAvoidingView>
+    ) : (
+      mainContainer
+    );
 
   return (
     <SafeAreaView
@@ -195,6 +201,7 @@ function ScreenShell({
               paddingHorizontal: spacing.lg,
               paddingVertical: spacing.md,
             },
+            webContainerStyle,
           ]}
         >
           <View style={styles.headerLeft}>
@@ -257,7 +264,12 @@ function ScreenShell({
       ) : null}
 
       {showSyncBanner ? (
-        <View style={{ paddingHorizontal: spacing.lg, paddingTop: spacing.sm }}>
+        <View
+          style={[
+            { paddingHorizontal: spacing.lg, paddingTop: spacing.sm },
+            webContainerStyle,
+          ]}
+        >
           <OfflineSyncBanner />
         </View>
       ) : null}
@@ -274,6 +286,7 @@ function ScreenShell({
               paddingHorizontal: spacing.lg,
               paddingVertical: spacing.md,
             },
+            webContainerStyle,
           ]}
         >
           {footer}

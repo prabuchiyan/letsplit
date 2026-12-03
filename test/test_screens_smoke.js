@@ -313,3 +313,47 @@ runTest('Final review wave UI contracts are wired across offline discard, cache 
   const dashboardSrc = read('src/screens/main/DashboardScreen.js');
   assert.ok(dashboardSrc.includes('maxHeight: 280'));
 });
+
+runTest('app.json and package.json configure Expo Web cleanly alongside Android', () => {
+  const root = path.resolve(__dirname, '..');
+  const appConfig = JSON.parse(fs.readFileSync(path.join(root, 'app.json'), 'utf8'));
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.ok(Array.isArray(appConfig.expo?.platforms) && appConfig.expo.platforms.includes('android'));
+  assert.ok(appConfig.expo.platforms.includes('web'));
+  assert.ok(pkg.dependencies && typeof pkg.dependencies['react-native-web'] === 'string');
+});
+
+runTest('platformHelpers subscribeHardwareBack and getShellWebContainerStyle handle web without BackHandler or keyboard offset errors', () => {
+  const {
+    subscribeHardwareBack,
+    getShellWebContainerStyle,
+  } = require('../src/utils/platformHelpers');
+
+  const cleanupNoListener = subscribeHardwareBack({
+    Platform: { OS: 'web' },
+    BackHandler: undefined,
+    onBack: () => true,
+  });
+  assert.strictEqual(typeof cleanupNoListener, 'function');
+  assert.doesNotThrow(() => cleanupNoListener());
+
+  const cleanupBrokenSub = subscribeHardwareBack({
+    Platform: { OS: 'android' },
+    BackHandler: { addEventListener: () => ({}) },
+    onBack: () => true,
+  });
+  assert.doesNotThrow(() => cleanupBrokenSub());
+
+  let removed = false;
+  const cleanupAndroid = subscribeHardwareBack({
+    Platform: { OS: 'android' },
+    BackHandler: { addEventListener: () => ({ remove: () => { removed = true; } }) },
+    onBack: () => true,
+  });
+  cleanupAndroid();
+  assert.strictEqual(removed, true);
+
+  assert.strictEqual(getShellWebContainerStyle('android'), null);
+  const webStyle = getShellWebContainerStyle('web');
+  assert.ok(webStyle && webStyle.maxWidth >= 600 && webStyle.alignSelf === 'center');
+});
