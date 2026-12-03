@@ -1,0 +1,36 @@
+{
+  "expo": {
+    "name": "LetSplit",
+    "slug": "letsplit",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "platforms": [
+      "android"
+    ],
+    "plugins": [
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/splash.png",
+          "backgroundColor": "#0B0F17",
+          "imageWidth": 200
+        }
+      ],
+      "expo-secure-store"
+    ],
+    "androidStatusBar": {
+      "backgroundColor": "#0B0F17",
+      "barStyle": "light-content"
+    },
+    "android": {
+      "package": "com.prabuchiyan.letsplit",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
+        "backgroundColor": "#0B0F17"
+      }
+    }
+  }
+}

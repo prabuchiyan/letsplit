@@ -1,0 +1,808 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function groupPath(groupId) {
+      return /databases/$(database)/documents/groups/$(groupId);
+    }
+
+    function memberPath(groupId, memberId) {
+      return /databases/$(database)/documents/groups/$(groupId)/members/$(memberId);
+    }
+
+    function invitePath(codeHash) {
+      return /databases/$(database)/documents/invites/$(codeHash);
+    }
+
+    function groupInvitePath(groupId, codeHash) {
+      return /databases/$(database)/documents/groups/$(groupId)/invites/$(codeHash);
+    }
+
+    function groupExists(groupId) {
+      return exists(groupPath(groupId));
+    }
+
+    function groupData(groupId) {
+      return get(groupPath(groupId)).data;
+    }
+
+    function groupDataAfter(groupId) {
+      return getAfter(groupPath(groupId)).data;
+    }
+
+    function memberData(groupId, memberId) {
+      return get(memberPath(groupId, memberId)).data;
+    }
+
+    function memberDataAfter(groupId, memberId) {
+      return getAfter(memberPath(groupId, memberId)).data;
+    }
+
+    function inviteData(codeHash) {
+      return get(invitePath(codeHash)).data;
+    }
+
+    function inviteDataAfter(codeHash) {
+      return getAfter(invitePath(codeHash)).data;
+    }
+
+    function isGroupActive(groupId) {
+      return groupExists(groupId) && groupData(groupId).status == 'ACTIVE';
+    }
+
+    function isGroupMember(groupId) {
+      return isSignedIn()
+        && groupExists(groupId)
+        && request.auth.uid in groupData(groupId).memberUserIds;
+    }
+
+    function isGroupAdmin(groupId) {
+      return isGroupMember(groupId)
+        && request.auth.uid in groupData(groupId).adminUserIds;
+    }
+
+    function isUniqueList(listValue) {
+      return listValue is list && listValue.toSet().size() == listValue.size();
+    }
+
+    function checkInviteRedemptionDocs(codeHash, groupId) {
+      let invBefore = inviteData(codeHash);
+      let invAfter = inviteDataAfter(codeHash);
+      return invBefore.groupId == groupId
+        && invBefore.revokedAt == null
+        && invBefore.expiresAt is timestamp
+        && invBefore.expiresAt > request.time
+        && invBefore.usedCount < invBefore.maxUses
+        && invAfter.usedCount == invBefore.usedCount + 1
+        && invAfter.lastRedeemedByUid == request.auth.uid
+        && getAfter(groupInvitePath(groupId, codeHash)).data.usedCount
+          == get(groupInvitePath(groupId, codeHash)).data.usedCount + 1;
+    }
+
+    function isValidInviteForRedemption(codeHash, groupId) {
+      return exists(invitePath(codeHash))
+        && exists(groupInvitePath(groupId, codeHash))
+        && checkInviteRedemptionDocs(codeHash, groupId);
+    }
+
+    function isActiveGuestMember(groupId, memberId) {
+      let m = memberData(groupId, memberId);
+      return m.type == 'GUEST' && m.status == 'ACTIVE';
+    }
+
+    function isValidInviteClaimTarget(groupId, claimMemberId) {
+      return claimMemberId == null
+        || (
+          claimMemberId is string
+          && claimMemberId.size() > 0
+          && exists(memberPath(groupId, claimMemberId))
+          && isActiveGuestMember(groupId, claimMemberId)
+        );
+    }
+
+    function isValidCreatorMemberAfter(groupId) {
+      let m = memberDataAfter(groupId, request.auth.uid);
+      return m.id == request.auth.uid
+        && m.groupId == groupId
+        && m.type == 'REGISTERED'
+        && m.userId == request.auth.uid
+        && m.role == 'ADMIN'
+        && m.status == 'ACTIVE'
+        && m.createdByUid == request.auth.uid;
+    }
+
+    function isValidGroupCreate(groupId) {
+      let d = request.resource.data;
+      return isSignedIn()
+        && d.id == groupId
+        && d.name is string
+        && d.name.size() > 0
+        && d.description is string
+        && d.currency == 'INR'
+        && d.status == 'ACTIVE'
+        && d.createdByUid == request.auth.uid
+        && d.memberUserIds == [request.auth.uid]
+        && d.adminUserIds == [request.auth.uid]
+        && d.removedMemberIds == []
+        && d.lastJoinInviteHash == null
+        && d.lastPromotedMemberId == null
+        && isValidCreatorMemberAfter(groupId);
+    }
+
+    function isAdminGroupMetadataOrStatusUpdate(prev, next) {
+      return (
+        prev.status == 'ARCHIVED'
+        && next.status == 'ACTIVE'
+        && next.diff(prev).affectedKeys().hasOnly(['status', 'updatedAt'])
+      ) || (
+        prev.status == 'ACTIVE'
+        && next.diff(prev).affectedKeys().hasOnly([
+          'name',
+          'description',
+          'status',
+          'updatedAt'
+        ])
+        && next.name is string
+        && next.name.size() > 0
+        && next.description is string
+      );
+    }
+
+    function isValidAdminRemovedMemberMatch(groupId, removedId, prev, next) {
+      let mBefore = memberData(groupId, removedId);
+      let mAfter = memberDataAfter(groupId, removedId);
+      return mBefore.status == 'ACTIVE'
+        && mAfter.status == 'REMOVED'
+        && (
+          (
+            mBefore.type == 'GUEST'
+            && next.memberUserIds == prev.memberUserIds
+            && next.adminUserIds == prev.adminUserIds
+          ) || (
+            mBefore.type == 'REGISTERED'
+            && mBefore.userId is string
+            && mBefore.userId in prev.memberUserIds
+            && !(mBefore.userId in next.memberUserIds)
+            && prev.memberUserIds.hasAll(next.memberUserIds)
+            && next.memberUserIds.size() == prev.memberUserIds.size() - 1
+            && (
+              (
+                mBefore.role == 'ADMIN'
+                && !(mBefore.userId in next.adminUserIds)
+                && prev.adminUserIds.hasAll(next.adminUserIds)
+                && next.adminUserIds.size() == prev.adminUserIds.size() - 1
+              ) || (
+                mBefore.role != 'ADMIN'
+                && next.adminUserIds == prev.adminUserIds
+              )
+            )
+          )
+        );
+    }
+
+    function isValidAdminRemovedMemberSync(groupId, prev, next) {
+      let diffRemoved = next.removedMemberIds.removeAll(prev.removedMemberIds);
+      return diffRemoved.size() == 1
+        && diffRemoved[0] is string
+        && !(diffRemoved[0] in prev.removedMemberIds)
+        && exists(memberPath(groupId, diffRemoved[0]))
+        && isValidAdminRemovedMemberMatch(groupId, diffRemoved[0], prev, next);
+    }
+
+    function isAdminSingleMemberRemoval(groupId, prev, next) {
+      return prev.status == 'ACTIVE'
+        && next.status == 'ACTIVE'
+        && next.diff(prev).affectedKeys().hasOnly([
+          'memberUserIds',
+          'adminUserIds',
+          'removedMemberIds',
+          'updatedAt'
+        ])
+        && next.removedMemberIds.hasAll(prev.removedMemberIds)
+        && next.removedMemberIds.size() == prev.removedMemberIds.size() + 1
+        && isValidAdminRemovedMemberSync(groupId, prev, next);
+    }
+
+    function isValidPromotedMemberDoc(groupId, targetMemberId, promotedUid) {
+      let mBefore = memberData(groupId, targetMemberId);
+      let mAfter = memberDataAfter(groupId, targetMemberId);
+      return mBefore.type == 'REGISTERED'
+        && mBefore.userId == promotedUid
+        && mBefore.status == 'ACTIVE'
+        && mAfter.role == 'ADMIN'
+        && mAfter.status == 'ACTIVE';
+    }
+
+    function isValidAdminPromotedMemberSync(groupId, prev, next) {
+      let diffPromoted = next.adminUserIds.removeAll(prev.adminUserIds);
+      return diffPromoted.size() == 1
+        && diffPromoted[0] is string
+        && diffPromoted[0] in prev.memberUserIds
+        && exists(memberPath(groupId, next.lastPromotedMemberId))
+        && isValidPromotedMemberDoc(groupId, next.lastPromotedMemberId, diffPromoted[0]);
+    }
+
+    function isAdminSingleMemberPromotion(groupId, prev, next) {
+      return prev.status == 'ACTIVE'
+        && next.status == 'ACTIVE'
+        && next.diff(prev).affectedKeys().hasOnly([
+          'adminUserIds',
+          'lastPromotedMemberId',
+          'updatedAt'
+        ])
+        && next.lastPromotedMemberId is string
+        && next.lastPromotedMemberId.size() > 0
+        && next.memberUserIds == prev.memberUserIds
+        && next.removedMemberIds == prev.removedMemberIds
+        && next.adminUserIds.hasAll(prev.adminUserIds)
+        && next.adminUserIds.size() == prev.adminUserIds.size() + 1
+        && isValidAdminPromotedMemberSync(groupId, prev, next);
+    }
+
+    function isValidGroupAdminUpdate(groupId) {
+      let prev = resource.data;
+      let next = request.resource.data;
+      return request.auth.uid in prev.memberUserIds
+        && request.auth.uid in prev.adminUserIds
+        && next.lastJoinInviteHash == prev.lastJoinInviteHash
+        && isUniqueList(next.memberUserIds)
+        && isUniqueList(next.adminUserIds)
+        && isUniqueList(next.removedMemberIds)
+        && next.memberUserIds.size() >= 1
+        && next.adminUserIds.size() >= 1
+        && next.memberUserIds.hasAll(next.adminUserIds)
+        && (
+          isAdminGroupMetadataOrStatusUpdate(prev, next)
+          || isAdminSingleMemberRemoval(groupId, prev, next)
+          || isAdminSingleMemberPromotion(groupId, prev, next)
+        );
+    }
+
+    function isStandardMemberSelfLeave(groupId, next) {
+      return exists(memberPath(groupId, request.auth.uid))
+        && memberData(groupId, request.auth.uid).userId == request.auth.uid
+        && memberData(groupId, request.auth.uid).role != 'ADMIN'
+        && memberData(groupId, request.auth.uid).status == 'ACTIVE'
+        && memberDataAfter(groupId, request.auth.uid).status == 'REMOVED'
+        && request.auth.uid in next.removedMemberIds;
+    }
+
+    function isValidClaimedGuestSelfLeaveDoc(groupId, memberId) {
+      let mBefore = memberData(groupId, memberId);
+      let mAfter = memberDataAfter(groupId, memberId);
+      return mBefore.userId == request.auth.uid
+        && mBefore.role != 'ADMIN'
+        && mBefore.status == 'ACTIVE'
+        && mAfter.status == 'REMOVED';
+    }
+
+    function isClaimedGuestSelfLeave(groupId, prev, next) {
+      let diffRemoved = next.removedMemberIds.removeAll(prev.removedMemberIds);
+      return !(
+          exists(memberPath(groupId, request.auth.uid))
+          && memberData(groupId, request.auth.uid).status == 'ACTIVE'
+        )
+        && diffRemoved.size() == 1
+        && diffRemoved[0] is string
+        && !(diffRemoved[0] in prev.removedMemberIds)
+        && exists(memberPath(groupId, diffRemoved[0]))
+        && isValidClaimedGuestSelfLeaveDoc(groupId, diffRemoved[0]);
+    }
+
+    function isValidSelfLeaveGroupUpdate(groupId) {
+      let prev = resource.data;
+      let next = request.resource.data;
+      return prev.status == 'ACTIVE'
+        && request.auth.uid in prev.memberUserIds
+        && !(request.auth.uid in prev.adminUserIds)
+        && !(request.auth.uid in next.memberUserIds)
+        && !(request.auth.uid in next.adminUserIds)
+        && next.adminUserIds == prev.adminUserIds
+        && next.diff(prev).affectedKeys().hasOnly([
+          'memberUserIds',
+          'removedMemberIds',
+          'updatedAt'
+        ])
+        && isUniqueList(next.memberUserIds)
+        && isUniqueList(next.removedMemberIds)
+        && next.memberUserIds.size() >= 1
+        && next.memberUserIds.size() == prev.memberUserIds.size() - 1
+        && prev.memberUserIds.hasAll(next.memberUserIds)
+        && next.removedMemberIds.hasAll(prev.removedMemberIds)
+        && next.removedMemberIds.size() == prev.removedMemberIds.size() + 1
+        && (
+          isStandardMemberSelfLeave(groupId, next)
+          || isClaimedGuestSelfLeave(groupId, prev, next)
+        );
+    }
+
+    function isValidJoinMemberAfter(groupId, hash) {
+      let inv = inviteData(hash);
+      return (
+        inv.claimMemberId == null
+        && memberDataAfter(groupId, request.auth.uid).id == request.auth.uid
+        && memberDataAfter(groupId, request.auth.uid).type == 'REGISTERED'
+        && memberDataAfter(groupId, request.auth.uid).userId == request.auth.uid
+        && memberDataAfter(groupId, request.auth.uid).role == 'MEMBER'
+        && memberDataAfter(groupId, request.auth.uid).status == 'ACTIVE'
+      ) || (
+        inv.claimMemberId != null
+        && memberDataAfter(groupId, inv.claimMemberId).id == inv.claimMemberId
+        && memberDataAfter(groupId, inv.claimMemberId).type == 'REGISTERED'
+        && memberDataAfter(groupId, inv.claimMemberId).userId == request.auth.uid
+        && memberDataAfter(groupId, inv.claimMemberId).role == 'MEMBER'
+        && memberDataAfter(groupId, inv.claimMemberId).status == 'ACTIVE'
+      );
+    }
+
+    function isValidInviteJoinGroupUpdate(groupId) {
+      let prev = resource.data;
+      let next = request.resource.data;
+      let hash = next.lastJoinInviteHash;
+      return prev.status == 'ACTIVE'
+        && !(request.auth.uid in prev.memberUserIds)
+        && request.auth.uid in next.memberUserIds
+        && next.diff(prev).affectedKeys().hasOnly([
+          'memberUserIds',
+          'lastJoinInviteHash',
+          'updatedAt'
+        ])
+        && isUniqueList(next.memberUserIds)
+        && next.memberUserIds.size() == prev.memberUserIds.size() + 1
+        && next.memberUserIds.hasAll(prev.memberUserIds)
+        && hash is string
+        && hash.size() > 0
+        && isValidInviteForRedemption(hash, groupId)
+        && isValidJoinMemberAfter(groupId, hash);
+    }
+
+    function isCreatorMemberCreate(groupId, memberId) {
+      let d = request.resource.data;
+      return !groupExists(groupId)
+        && existsAfter(groupPath(groupId))
+        && memberId == request.auth.uid
+        && d.id == memberId
+        && d.groupId == groupId
+        && d.type == 'REGISTERED'
+        && d.userId == request.auth.uid
+        && d.role == 'ADMIN'
+        && d.status == 'ACTIVE'
+        && d.createdByUid == request.auth.uid
+        && d.displayName is string
+        && d.displayName.size() > 0
+        && groupDataAfter(groupId).createdByUid == request.auth.uid
+        && groupDataAfter(groupId).memberUserIds == [request.auth.uid]
+        && groupDataAfter(groupId).adminUserIds == [request.auth.uid]
+        && groupDataAfter(groupId).status == 'ACTIVE';
+    }
+
+    function isAdminGuestMemberCreate(groupId, memberId) {
+      let d = request.resource.data;
+      return isGroupActive(groupId)
+        && isGroupAdmin(groupId)
+        && d.id == memberId
+        && d.groupId == groupId
+        && d.type == 'GUEST'
+        && d.userId == null
+        && d.role == 'MEMBER'
+        && d.status == 'ACTIVE'
+        && d.createdByUid == request.auth.uid
+        && d.displayName is string
+        && d.displayName.size() > 0;
+    }
+
+    function isValidMemberJoinInviteRef(groupId, expectedClaimMemberId) {
+      let joinHash = groupDataAfter(groupId).lastJoinInviteHash;
+      return joinHash is string
+        && joinHash.size() > 0
+        && exists(invitePath(joinHash))
+        && inviteData(joinHash).groupId == groupId
+        && inviteData(joinHash).claimMemberId == expectedClaimMemberId
+        && inviteData(joinHash).revokedAt == null
+        && inviteData(joinHash).expiresAt is timestamp
+        && inviteData(joinHash).expiresAt > request.time
+        && inviteData(joinHash).usedCount < inviteData(joinHash).maxUses
+        && inviteDataAfter(joinHash).usedCount == inviteData(joinHash).usedCount + 1
+        && inviteDataAfter(joinHash).lastRedeemedByUid == request.auth.uid;
+    }
+
+    function isInviteSelfJoinMemberCreate(groupId, memberId) {
+      let d = request.resource.data;
+      return isGroupActive(groupId)
+        && memberId == request.auth.uid
+        && !(request.auth.uid in groupData(groupId).memberUserIds)
+        && request.auth.uid in groupDataAfter(groupId).memberUserIds
+        && isValidMemberJoinInviteRef(groupId, null)
+        && d.id == memberId
+        && d.groupId == groupId
+        && d.type == 'REGISTERED'
+        && d.userId == request.auth.uid
+        && d.role == 'MEMBER'
+        && d.status == 'ACTIVE'
+        && d.displayName is string
+        && d.displayName.size() > 0;
+    }
+
+    function isValidMemberCreate(groupId, memberId) {
+      return isSignedIn()
+        && (
+          isCreatorMemberCreate(groupId, memberId)
+          || isAdminGuestMemberCreate(groupId, memberId)
+          || isInviteSelfJoinMemberCreate(groupId, memberId)
+        );
+    }
+
+    function hasImmutableMemberBase(prev, next) {
+      return next.id == prev.id
+        && next.groupId == prev.groupId
+        && next.createdByUid == prev.createdByUid
+        && next.joinedAt == prev.joinedAt;
+    }
+
+    function isAdminMemberUpdate(groupId, memberId, prev, next) {
+      return isGroupActive(groupId)
+        && isGroupAdmin(groupId)
+        && next.type == prev.type
+        && next.userId == prev.userId
+        && prev.status == 'ACTIVE'
+        && (
+          (
+            next.diff(prev).affectedKeys().hasOnly(['role', 'updatedAt'])
+            && prev.type == 'REGISTERED'
+            && next.role == 'ADMIN'
+            && next.status == 'ACTIVE'
+            && prev.userId in groupDataAfter(groupId).adminUserIds
+            && groupDataAfter(groupId).lastPromotedMemberId == memberId
+          )
+          || (
+            next.diff(prev).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && next.status == 'REMOVED'
+            && next.role == prev.role
+            && memberId in groupDataAfter(groupId).removedMemberIds
+            && (
+              prev.type != 'REGISTERED'
+              || (
+                !(prev.userId in groupDataAfter(groupId).memberUserIds)
+                && !(prev.userId in groupDataAfter(groupId).adminUserIds)
+              )
+            )
+          )
+          || (
+            next.diff(prev).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+            && prev.type == 'GUEST'
+            && next.displayName is string
+            && next.displayName.size() > 0
+          )
+        );
+    }
+
+    function isSelfDisplayNameMemberUpdate(groupId, prev, next) {
+      return isGroupActive(groupId)
+        && isGroupMember(groupId)
+        && prev.type == 'REGISTERED'
+        && prev.userId == request.auth.uid
+        && prev.status == 'ACTIVE'
+        && next.diff(prev).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+        && next.displayName is string
+        && next.displayName.size() > 0;
+    }
+
+    function isVoluntaryLeaveMemberUpdate(groupId, memberId, prev, next) {
+      return isGroupActive(groupId)
+        && isGroupMember(groupId)
+        && prev.type == 'REGISTERED'
+        && prev.userId == request.auth.uid
+        && prev.role != 'ADMIN'
+        && prev.status == 'ACTIVE'
+        && next.diff(prev).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && next.status == 'REMOVED'
+        && !(request.auth.uid in groupDataAfter(groupId).memberUserIds)
+        && !(request.auth.uid in groupDataAfter(groupId).adminUserIds)
+        && memberId in groupDataAfter(groupId).removedMemberIds;
+    }
+
+    function isGuestClaimMemberUpdate(groupId, memberId, prev, next) {
+      return isGroupActive(groupId)
+        && !(request.auth.uid in groupData(groupId).memberUserIds)
+        && prev.type == 'GUEST'
+        && prev.userId == null
+        && prev.role == 'MEMBER'
+        && prev.status == 'ACTIVE'
+        && next.diff(prev).affectedKeys().hasOnly([
+          'type',
+          'userId',
+          'displayName',
+          'claimedAt',
+          'updatedAt'
+        ])
+        && next.type == 'REGISTERED'
+        && next.userId == request.auth.uid
+        && next.claimedAt != null
+        && next.displayName is string
+        && next.displayName.size() > 0
+        && request.auth.uid in groupDataAfter(groupId).memberUserIds
+        && isValidMemberJoinInviteRef(groupId, memberId);
+    }
+
+    function isValidMemberUpdate(groupId, memberId) {
+      let prev = resource.data;
+      let next = request.resource.data;
+      return isSignedIn()
+        && hasImmutableMemberBase(prev, next)
+        && (
+          isAdminMemberUpdate(groupId, memberId, prev, next)
+          || isSelfDisplayNameMemberUpdate(groupId, prev, next)
+          || isVoluntaryLeaveMemberUpdate(groupId, memberId, prev, next)
+          || isGuestClaimMemberUpdate(groupId, memberId, prev, next)
+        );
+    }
+
+    function hasMatchingSplitsKeys(expData) {
+      return expData.splits is map
+        && expData.splits.keys().toSet() == expData.participantMemberIds.toSet();
+    }
+
+    function expenseReferencesRemovedMember(groupId, expData) {
+      let g = groupData(groupId);
+      return g.removedMemberIds.size() > 0
+        && (
+          expData.paidByMemberId in g.removedMemberIds
+          || expData.participantMemberIds.hasAny(g.removedMemberIds)
+          || (expData.splits is map && expData.splits.keys().hasAny(g.removedMemberIds))
+        );
+    }
+
+    function settlementReferencesRemovedMember(groupId, stData) {
+      let g = groupData(groupId);
+      return g.removedMemberIds.size() > 0
+        && (
+          stData.fromMemberId in g.removedMemberIds
+          || stData.toMemberId in g.removedMemberIds
+        );
+    }
+
+    match /users/{uid} {
+      allow list: if false;
+      allow get, delete: if isSignedIn() && request.auth.uid == uid;
+      allow create, update: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid;
+    }
+
+    match /invites/{codeHash} {
+      allow list: if false;
+      allow get: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.groupId is string
+        && request.resource.data.groupId.size() > 0
+        && isGroupActive(request.resource.data.groupId)
+        && isGroupAdmin(request.resource.data.groupId)
+        && request.resource.data.codeHash == codeHash
+        && request.resource.data.createdByUid == request.auth.uid
+        && request.resource.data.usedCount == 0
+        && request.resource.data.revokedAt == null
+        && request.resource.data.maxUses is int
+        && request.resource.data.maxUses > 0
+        && (request.resource.data.claimMemberId == null || request.resource.data.maxUses == 1)
+        && isValidInviteClaimTarget(
+          request.resource.data.groupId,
+          request.resource.data.claimMemberId
+        )
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time
+        && existsAfter(groupInvitePath(request.resource.data.groupId, codeHash))
+        && getAfter(groupInvitePath(request.resource.data.groupId, codeHash)).data.codeHash == codeHash
+        && getAfter(groupInvitePath(request.resource.data.groupId, codeHash)).data.groupId
+          == request.resource.data.groupId;
+      allow update: if (
+          isGroupActive(resource.data.groupId)
+          && isGroupAdmin(resource.data.groupId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['revokedAt'])
+          && request.resource.data.revokedAt != null
+        ) || (
+          isSignedIn()
+          && isGroupActive(resource.data.groupId)
+          && !(request.auth.uid in groupData(resource.data.groupId).memberUserIds)
+          && resource.data.revokedAt == null
+          && resource.data.expiresAt is timestamp
+          && resource.data.expiresAt > request.time
+          && resource.data.usedCount < resource.data.maxUses
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'usedCount',
+            'lastRedeemedByUid',
+            'lastRedeemedAt'
+          ])
+          && request.resource.data.usedCount == resource.data.usedCount + 1
+          && request.resource.data.lastRedeemedByUid == request.auth.uid
+          && request.resource.data.lastRedeemedAt != null
+          && request.auth.uid in groupDataAfter(resource.data.groupId).memberUserIds
+          && groupDataAfter(resource.data.groupId).lastJoinInviteHash == codeHash
+        );
+      allow delete: if isGroupActive(resource.data.groupId)
+        && isGroupAdmin(resource.data.groupId);
+    }
+
+    match /groups/{groupId} {
+      allow read: if isSignedIn() && request.auth.uid in resource.data.memberUserIds;
+      allow create: if isValidGroupCreate(groupId);
+      allow update: if isSignedIn()
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.currency == resource.data.currency
+        && request.resource.data.createdByUid == resource.data.createdByUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.status in ['ACTIVE', 'ARCHIVED']
+        && (
+          isValidGroupAdminUpdate(groupId)
+          || isValidSelfLeaveGroupUpdate(groupId)
+          || isValidInviteJoinGroupUpdate(groupId)
+        );
+      allow delete: if isGroupAdmin(groupId)
+        && resource.data.memberUserIds.size() <= 1;
+
+      match /members/{memberId} {
+        allow read: if isGroupMember(groupId);
+        allow create: if isValidMemberCreate(groupId, memberId);
+        allow update: if isValidMemberUpdate(groupId, memberId);
+        allow delete: if false;
+      }
+
+      match /invites/{codeHash} {
+        allow read: if isGroupAdmin(groupId);
+        allow create: if isGroupActive(groupId)
+          && isGroupAdmin(groupId)
+          && request.resource.data.codeHash == codeHash
+          && request.resource.data.groupId == groupId
+          && request.resource.data.createdByUid == request.auth.uid
+          && request.resource.data.usedCount == 0
+          && request.resource.data.revokedAt == null
+          && request.resource.data.maxUses is int
+          && request.resource.data.maxUses > 0
+          && (request.resource.data.claimMemberId == null || request.resource.data.maxUses == 1)
+          && isValidInviteClaimTarget(groupId, request.resource.data.claimMemberId)
+          && existsAfter(invitePath(codeHash))
+          && getAfter(invitePath(codeHash)).data.codeHash == codeHash
+          && getAfter(invitePath(codeHash)).data.groupId == groupId;
+        allow update: if (
+            isGroupActive(groupId)
+            && isGroupAdmin(groupId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['revokedAt'])
+            && request.resource.data.revokedAt != null
+          ) || (
+            isSignedIn()
+            && isGroupActive(groupId)
+            && !(request.auth.uid in groupData(groupId).memberUserIds)
+            && exists(invitePath(codeHash))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedCount'])
+            && request.resource.data.usedCount == resource.data.usedCount + 1
+            && inviteDataAfter(codeHash).usedCount == inviteData(codeHash).usedCount + 1
+            && inviteDataAfter(codeHash).lastRedeemedByUid == request.auth.uid
+            && request.auth.uid in groupDataAfter(groupId).memberUserIds
+            && groupDataAfter(groupId).lastJoinInviteHash == codeHash
+          );
+        allow delete: if isGroupActive(groupId) && isGroupAdmin(groupId);
+      }
+
+      match /expenses/{expenseId} {
+        allow read: if isGroupMember(groupId);
+        allow create: if isGroupActive(groupId)
+          && isGroupMember(groupId)
+          && request.resource.data.id == expenseId
+          && request.resource.data.groupId == groupId
+          && request.resource.data.createdByUid == request.auth.uid
+          && request.resource.data.amountPaise is int
+          && request.resource.data.amountPaise > 0
+          && request.resource.data.version == 1
+          && request.resource.data.paidByMemberId is string
+          && request.resource.data.paidByMemberId.size() > 0
+          && request.resource.data.participantMemberIds is list
+          && request.resource.data.participantMemberIds.size() > 0
+          && hasMatchingSplitsKeys(request.resource.data)
+          && request.resource.data.splitType in ['EQUAL', 'CUSTOM']
+          && request.resource.data.deletedAt == null
+          && !expenseReferencesRemovedMember(groupId, request.resource.data);
+        allow update: if isGroupActive(groupId)
+          && isGroupMember(groupId)
+          && (resource.data.createdByUid == request.auth.uid || isGroupAdmin(groupId))
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.groupId == resource.data.groupId
+          && request.resource.data.createdByUid == resource.data.createdByUid
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.amountPaise is int
+          && request.resource.data.amountPaise > 0
+          && request.resource.data.paidByMemberId is string
+          && request.resource.data.paidByMemberId.size() > 0
+          && request.resource.data.participantMemberIds is list
+          && request.resource.data.participantMemberIds.size() > 0
+          && request.resource.data.splits is map
+          && request.resource.data.splitType in ['EQUAL', 'CUSTOM']
+          && request.resource.data.version == resource.data.version + 1
+          && request.resource.data.updatedByUid == request.auth.uid
+          && (
+            (
+              !expenseReferencesRemovedMember(groupId, resource.data)
+              && !expenseReferencesRemovedMember(groupId, request.resource.data)
+              && hasMatchingSplitsKeys(request.resource.data)
+            )
+            || (
+              expenseReferencesRemovedMember(groupId, resource.data)
+              && request.resource.data.amountPaise == resource.data.amountPaise
+              && request.resource.data.paidByMemberId == resource.data.paidByMemberId
+              && request.resource.data.splitType == resource.data.splitType
+              && request.resource.data.participantMemberIds == resource.data.participantMemberIds
+              && request.resource.data.splits == resource.data.splits
+              && request.resource.data.expenseDate == resource.data.expenseDate
+              && request.resource.data.deletedAt == resource.data.deletedAt
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'description',
+                'category',
+                'notes',
+                'updatedByUid',
+                'updatedAt',
+                'version'
+              ])
+            )
+          );
+        allow delete: if false;
+      }
+
+      match /settlements/{settlementId} {
+        allow read: if isGroupMember(groupId);
+        allow create: if isGroupActive(groupId)
+          && isGroupMember(groupId)
+          && request.resource.data.id == settlementId
+          && request.resource.data.groupId == groupId
+          && request.resource.data.createdByUid == request.auth.uid
+          && request.resource.data.amountPaise is int
+          && request.resource.data.amountPaise > 0
+          && request.resource.data.fromMemberId is string
+          && request.resource.data.fromMemberId.size() > 0
+          && request.resource.data.toMemberId is string
+          && request.resource.data.toMemberId.size() > 0
+          && request.resource.data.fromMemberId != request.resource.data.toMemberId
+          && request.resource.data.version == 1
+          && request.resource.data.deletedAt == null
+          && !settlementReferencesRemovedMember(groupId, request.resource.data);
+        allow update: if isGroupActive(groupId)
+          && isGroupMember(groupId)
+          && (resource.data.createdByUid == request.auth.uid || isGroupAdmin(groupId))
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.groupId == resource.data.groupId
+          && request.resource.data.createdByUid == resource.data.createdByUid
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.amountPaise is int
+          && request.resource.data.amountPaise > 0
+          && request.resource.data.fromMemberId != request.resource.data.toMemberId
+          && request.resource.data.version == resource.data.version + 1
+          && request.resource.data.updatedByUid == request.auth.uid
+          && (
+            (
+              !settlementReferencesRemovedMember(groupId, resource.data)
+              && !settlementReferencesRemovedMember(groupId, request.resource.data)
+            )
+            || (
+              settlementReferencesRemovedMember(groupId, resource.data)
+              && request.resource.data.amountPaise == resource.data.amountPaise
+              && request.resource.data.fromMemberId == resource.data.fromMemberId
+              && request.resource.data.toMemberId == resource.data.toMemberId
+              && request.resource.data.settlementDate == resource.data.settlementDate
+              && request.resource.data.deletedAt == resource.data.deletedAt
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'notes',
+                'updatedByUid',
+                'updatedAt',
+                'version'
+              ])
+            )
+          );
+        allow delete: if false;
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
