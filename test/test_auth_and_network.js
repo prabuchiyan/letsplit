@@ -1,6 +1,8 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
+const babel = require('@babel/core');
 const React = require('react');
 const { deleteApp } = require('firebase/app');
 
@@ -920,6 +922,71 @@ async function main() {
       formatMutationError(permErr, 'Connection lost. Saved offline.'),
       'Missing or insufficient permissions.'
     );
+  });
+
+  await runTest('firebase.js preserves EXPO_PUBLIC_FIREBASE_* values after babel-preset-expo production transform', async () => {
+    const firebasePath = path.resolve(__dirname, '../src/services/firebase.js');
+    const source = fs.readFileSync(firebasePath, 'utf8');
+    const envKeys = [
+      'EXPO_PUBLIC_FIREBASE_API_KEY',
+      'EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN',
+      'EXPO_PUBLIC_FIREBASE_PROJECT_ID',
+      'EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET',
+      'EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID',
+      'EXPO_PUBLIC_FIREBASE_APP_ID',
+    ];
+    const savedEnv = {};
+    for (const key of envKeys) {
+      savedEnv[key] = process.env[key];
+    }
+
+    try {
+      process.env.EXPO_PUBLIC_FIREBASE_API_KEY = 'AIzaSyTestInlineKey';
+      process.env.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN = 'letsplit-test.firebaseapp.com';
+      process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID = 'letsplit-test';
+      process.env.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET = 'letsplit-test.firebasestorage.app';
+      process.env.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID = '1234567890';
+      process.env.EXPO_PUBLIC_FIREBASE_APP_ID = '1:1234567890:web:abcdef123456';
+
+      const transformed = babel.transformSync(source, {
+        filename: firebasePath,
+        cwd: path.resolve(__dirname, '..'),
+        caller: {
+          name: 'metro',
+          bundler: 'metro',
+          platform: 'android',
+          isDev: false,
+        },
+      });
+
+      const sandboxModule = { exports: {} };
+      const sandbox = {
+        module: sandboxModule,
+        exports: sandboxModule.exports,
+        process: { env: { NODE_ENV: 'production' } },
+        require: (id) => {
+          throw new Error(`Unexpected runtime require during config read: ${id}`);
+        },
+      };
+      vm.runInNewContext(transformed.code, sandbox);
+
+      const config = sandboxModule.exports.getFirebaseConfig();
+      assert.strictEqual(config.apiKey, 'AIzaSyTestInlineKey');
+      assert.strictEqual(config.authDomain, 'letsplit-test.firebaseapp.com');
+      assert.strictEqual(config.projectId, 'letsplit-test');
+      assert.strictEqual(config.storageBucket, 'letsplit-test.firebasestorage.app');
+      assert.strictEqual(config.messagingSenderId, '1234567890');
+      assert.strictEqual(config.appId, '1:1234567890:web:abcdef123456');
+      assert.strictEqual(sandboxModule.exports.isFirebaseConfigured(), true);
+    } finally {
+      for (const key of envKeys) {
+        if (savedEnv[key] !== undefined) {
+          process.env[key] = savedEnv[key];
+        } else {
+          delete process.env[key];
+        }
+      }
+    }
   });
 }
 

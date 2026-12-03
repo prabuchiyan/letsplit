@@ -2,13 +2,13 @@ const REQUIRED_CONFIG_KEYS = ['apiKey', 'projectId', 'appId'];
 
 let cachedClients = null;
 
-function readEnv(key) {
-  const value = process.env[key];
+function trimEnv(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
 /**
  * Read Firebase web/RN SDK configuration from Expo public environment variables.
+ * Uses static process.env.EXPO_PUBLIC_* reads so babel-preset-expo inlines them in release builds.
  * @returns {{
  *   apiKey: string,
  *   authDomain: string,
@@ -20,12 +20,12 @@ function readEnv(key) {
  */
 function getFirebaseConfig() {
   return {
-    apiKey: readEnv('EXPO_PUBLIC_FIREBASE_API_KEY'),
-    authDomain: readEnv('EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN'),
-    projectId: readEnv('EXPO_PUBLIC_FIREBASE_PROJECT_ID'),
-    storageBucket: readEnv('EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET'),
-    messagingSenderId: readEnv('EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID'),
-    appId: readEnv('EXPO_PUBLIC_FIREBASE_APP_ID'),
+    apiKey: trimEnv(process.env.EXPO_PUBLIC_FIREBASE_API_KEY),
+    authDomain: trimEnv(process.env.EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN),
+    projectId: trimEnv(process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID),
+    storageBucket: trimEnv(process.env.EXPO_PUBLIC_FIREBASE_STORAGE_BUCKET),
+    messagingSenderId: trimEnv(process.env.EXPO_PUBLIC_FIREBASE_MESSAGING_SENDER_ID),
+    appId: trimEnv(process.env.EXPO_PUBLIC_FIREBASE_APP_ID),
   };
 }
 
