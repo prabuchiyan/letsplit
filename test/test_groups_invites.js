@@ -1577,6 +1577,7 @@ async function main() {
     // Non-permission errors (e.g., unavailable) propagate unchanged
     const offlineInviteSvc = createInviteService({
       ...firestoreDeps,
+      now: () => Date.UTC(2026, 11, 2, 10, 0, 0),
       writeBatch() {
         return {
           update() {},
