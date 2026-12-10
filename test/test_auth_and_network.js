@@ -988,6 +988,82 @@ async function main() {
       }
     }
   });
+
+  await runTest('NetworkContext browser probe and online/offline listeners track navigator.onLine without CORS fetch', async () => {
+    const {
+      createBrowserOnlineProbe,
+      attachBrowserConnectivityListeners,
+      createReachabilityChecker,
+    } = require('../src/context/NetworkContext');
+
+    const nav = { onLine: false };
+    const probe = createBrowserOnlineProbe(nav);
+    assert.strictEqual(await probe(), false);
+    nav.onLine = true;
+    assert.strictEqual(await probe(), true);
+
+    const listeners = {};
+    const fakeWindow = {
+      addEventListener: (ev, fn) => { listeners[ev] = fn; },
+      removeEventListener: (ev, fn) => { if (listeners[ev] === fn) delete listeners[ev]; },
+    };
+    const checker = createReachabilityChecker({ probeFn: probe, initialOnline: true });
+    const detach = attachBrowserConnectivityListeners(fakeWindow, checker);
+    assert.strictEqual(typeof listeners.online, 'function');
+    assert.strictEqual(typeof listeners.offline, 'function');
+
+    listeners.offline();
+    assert.strictEqual(checker.getState().isOnline, false);
+    listeners.online();
+    assert.strictEqual(checker.getState().isOnline, true);
+
+    detach();
+    assert.strictEqual(listeners.online, undefined);
+    assert.strictEqual(listeners.offline, undefined);
+  });
+
+  await runTest('firebase.js uses getAuth(app) when getReactNativePersistence is absent (browser web session persistence)', async () => {
+    const prevEnv = {
+      apiKey: process.env.EXPO_PUBLIC_FIREBASE_API_KEY,
+      projectId: process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID,
+      appId: process.env.EXPO_PUBLIC_FIREBASE_APP_ID,
+    };
+    process.env.EXPO_PUBLIC_FIREBASE_API_KEY = 'web-key';
+    process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID = 'web-project';
+    process.env.EXPO_PUBLIC_FIREBASE_APP_ID = '1:999:web:web';
+    resetFirebaseClients();
+
+    let getAuthCalls = 0;
+    let initializeAuthCalls = 0;
+    const fakeApp = { name: '[DEFAULT]' };
+    const fakeBrowserAuth = { name: 'browser-auth' };
+    const fakeDb = { name: 'db' };
+    try {
+      const clients = getFirebaseClients({
+        firebaseApp: { getApps: () => [], getApp: () => fakeApp, initializeApp: () => fakeApp },
+        firebaseAuth: {
+          getAuth: () => { getAuthCalls += 1; return fakeBrowserAuth; },
+          initializeAuth: () => { initializeAuthCalls += 1; return fakeBrowserAuth; },
+        },
+        firebaseFirestore: {
+          memoryLocalCache: () => ({}),
+          initializeFirestore: () => fakeDb,
+          getFirestore: () => fakeDb,
+        },
+      });
+      assert.strictEqual(clients.auth, fakeBrowserAuth);
+      assert.strictEqual(getAuthCalls, 1);
+      assert.strictEqual(initializeAuthCalls, 0);
+    } finally {
+      resetFirebaseClients();
+      if (prevEnv.apiKey !== undefined) process.env.EXPO_PUBLIC_FIREBASE_API_KEY = prevEnv.apiKey;
+      else delete process.env.EXPO_PUBLIC_FIREBASE_API_KEY;
+      if (prevEnv.projectId !== undefined) process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID = prevEnv.projectId;
+      else delete process.env.EXPO_PUBLIC_FIREBASE_PROJECT_ID;
+      if (prevEnv.appId !== undefined) process.env.EXPO_PUBLIC_FIREBASE_APP_ID = prevEnv.appId;
+      else delete process.env.EXPO_PUBLIC_FIREBASE_APP_ID;
+    }
+  });
 }
 
 main().catch((err) => {

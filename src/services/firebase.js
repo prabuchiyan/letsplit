@@ -76,21 +76,32 @@ function getFirebaseClients(deps) {
   const app = getApps().length === 0 ? initializeApp(config) : getApp();
 
   let auth;
-  try {
-    let authOptions;
-    if (typeof getReactNativePersistence === 'function') {
+  if (typeof getReactNativePersistence === 'function') {
+    try {
       const AsyncStorageModule =
         (deps && deps.asyncStorage) ||
         require('@react-native-async-storage/async-storage');
       const AsyncStorage = AsyncStorageModule.default || AsyncStorageModule;
-      authOptions = { persistence: getReactNativePersistence(AsyncStorage) };
+      const authOptions = { persistence: getReactNativePersistence(AsyncStorage) };
+      auth = initializeAuth(app, authOptions);
+    } catch (err) {
+      if (err && err.code === 'auth/already-initialized') {
+        auth = getAuth(app);
+      } else {
+        throw err;
+      }
     }
-    auth = initializeAuth(app, authOptions);
-  } catch (err) {
-    if (err && err.code === 'auth/already-initialized') {
-      auth = getAuth(app);
-    } else {
-      throw err;
+  } else if (typeof getAuth === 'function') {
+    auth = getAuth(app);
+  } else {
+    try {
+      auth = initializeAuth(app);
+    } catch (err) {
+      if (err && err.code === 'auth/already-initialized' && typeof getAuth === 'function') {
+        auth = getAuth(app);
+      } else {
+        throw err;
+      }
     }
   }
 
