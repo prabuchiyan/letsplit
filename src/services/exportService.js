@@ -77,8 +77,11 @@ function resolveBrowserDom(explicitDom) {
   return null;
 }
 
+const BLOB_REVOKE_DELAY_MS = 1000;
+
 /**
- * Trigger a browser Blob file download with safe DOM and object URL cleanup.
+ * Trigger a browser Blob file download with safe DOM cleanup and deferred object URL revocation
+ * so Chromium browsers finish reading the Blob before its URL is invalidated.
  * @param {object} options
  * @returns {{ fileUri: string, fileName: string, shared: false, downloaded: true }}
  */
@@ -88,24 +91,26 @@ function triggerBrowserFileDownload({ fileName, content, mimeType, dom } = {}) {
     throw new Error('Browser file download APIs are unavailable');
   }
 
-  const { documentObj, BlobCtor, urlApi } = resolvedDom;
+  const { documentObj, BlobCtor, urlApi, scheduleRevoke } = resolvedDom;
   const blob = new BlobCtor([content], { type: mimeType || 'text/plain;charset=utf-8' });
   const objectUrl = urlApi.createObjectURL(blob);
-  const anchor = documentObj.createElement('a');
-  anchor.href = objectUrl;
-  anchor.download = fileName;
-  if (anchor.style) {
-    anchor.style.display = 'none';
-  }
-
-  if (documentObj.body && typeof documentObj.body.appendChild === 'function') {
-    documentObj.body.appendChild(anchor);
-  }
+  let anchor = null;
+  let downloadTriggered = false;
 
   try {
+    anchor = documentObj.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = fileName;
+    if (anchor.style) {
+      anchor.style.display = 'none';
+    }
+    if (documentObj.body && typeof documentObj.body.appendChild === 'function') {
+      documentObj.body.appendChild(anchor);
+    }
     if (typeof anchor.click === 'function') {
       anchor.click();
     }
+    downloadTriggered = true;
     return {
       fileUri: objectUrl,
       fileName,
@@ -114,16 +119,38 @@ function triggerBrowserFileDownload({ fileName, content, mimeType, dom } = {}) {
     };
   } finally {
     try {
-      if (typeof anchor.remove === 'function') {
-        anchor.remove();
-      } else if (documentObj.body && typeof documentObj.body.removeChild === 'function') {
-        documentObj.body.removeChild(anchor);
+      if (anchor) {
+        if (typeof anchor.remove === 'function') {
+          anchor.remove();
+        } else if (documentObj.body && typeof documentObj.body.removeChild === 'function') {
+          documentObj.body.removeChild(anchor);
+        }
       }
     } catch (_err) {
       // Ignore DOM cleanup errors after download attempt.
     }
     if (typeof urlApi.revokeObjectURL === 'function') {
-      urlApi.revokeObjectURL(objectUrl);
+      if (downloadTriggered) {
+        const revokeFn = () => {
+          try {
+            urlApi.revokeObjectURL(objectUrl);
+          } catch (_err) {
+            // Ignore late revocation failure.
+          }
+        };
+        if (typeof scheduleRevoke === 'function') {
+          scheduleRevoke(revokeFn, BLOB_REVOKE_DELAY_MS);
+        } else if (typeof setTimeout === 'function') {
+          const timerId = setTimeout(revokeFn, BLOB_REVOKE_DELAY_MS);
+          if (timerId && typeof timerId.unref === 'function') {
+            timerId.unref();
+          }
+        } else {
+          revokeFn();
+        }
+      } else {
+        urlApi.revokeObjectURL(objectUrl);
+      }
     }
   }
 }

@@ -2375,11 +2375,12 @@ async function main() {
     unsub2();
   });
 
-  await runTest('exportService triggers browser Blob download and cleans up DOM/URL even when click throws', async () => {
+  await runTest('exportService defers Blob URL revocation on success and revokes synchronously if DOM/click throws', async () => {
     let clicked = 0;
     let removed = 0;
     let revokedUrl = null;
     let appendedNode = null;
+    const scheduledRevokes = [];
     const fakeAnchor = {
       style: {},
       click: () => { clicked += 1; },
@@ -2398,6 +2399,9 @@ async function main() {
         createObjectURL: () => 'blob:letsplit-test-1',
         revokeObjectURL: (u) => { revokedUrl = u; },
       },
+      scheduleRevoke: (fn, delayMs) => {
+        scheduledRevokes.push({ fn, delayMs });
+      },
     };
 
     const webExport = createExportService({ webDom: fakeDom });
@@ -2409,11 +2413,28 @@ async function main() {
     });
     assert.strictEqual(clicked, 1);
     assert.strictEqual(removed >= 1, true);
+    assert.strictEqual(revokedUrl, null, 'Must not synchronously revoke Blob URL before browser download starts');
+    assert.strictEqual(scheduledRevokes.length, 1);
+    assert.ok(scheduledRevokes[0].delayMs >= 500);
+    scheduledRevokes[0].fn();
     assert.strictEqual(revokedUrl, 'blob:letsplit-test-1');
     assert.ok(appendedNode && appendedNode.download && appendedNode.download.endsWith('.csv'));
     assert.strictEqual(csvRes.downloaded, true);
 
-    // Revoke still runs if click throws
+    // Revoke runs synchronously without deferring if appendChild throws before click
+    revokedUrl = null;
+    scheduledRevokes.length = 0;
+    const origAppend = fakeDom.documentObj.body.appendChild;
+    fakeDom.documentObj.body.appendChild = () => { throw new Error('dom attach failed'); };
+    await assert.rejects(
+      () => createExportService({ webDom: fakeDom }).exportGroupJsonBackup({ group: { id: 'g1', name: 'Goa' } }),
+      /dom attach failed/
+    );
+    assert.strictEqual(revokedUrl, 'blob:letsplit-test-1');
+    assert.strictEqual(scheduledRevokes.length, 0);
+    fakeDom.documentObj.body.appendChild = origAppend;
+
+    // Revoke runs synchronously without deferring if click throws
     revokedUrl = null;
     fakeAnchor.click = () => { throw new Error('blocked'); };
     await assert.rejects(
@@ -2421,6 +2442,7 @@ async function main() {
       /blocked/
     );
     assert.strictEqual(revokedUrl, 'blob:letsplit-test-1');
+    assert.strictEqual(scheduledRevokes.length, 0);
   });
 
   console.log('\nAll sync, conflict, settlement, and export tests passed!');
