@@ -2375,6 +2375,54 @@ async function main() {
     unsub2();
   });
 
+  await runTest('exportService triggers browser Blob download and cleans up DOM/URL even when click throws', async () => {
+    let clicked = 0;
+    let removed = 0;
+    let revokedUrl = null;
+    let appendedNode = null;
+    const fakeAnchor = {
+      style: {},
+      click: () => { clicked += 1; },
+      remove: () => { removed += 1; },
+    };
+    const fakeDom = {
+      documentObj: {
+        body: {
+          appendChild: (node) => { appendedNode = node; },
+          removeChild: () => { removed += 1; },
+        },
+        createElement: () => fakeAnchor,
+      },
+      BlobCtor: function FakeBlob(parts, opts) { this.parts = parts; this.opts = opts; },
+      urlApi: {
+        createObjectURL: () => 'blob:letsplit-test-1',
+        revokeObjectURL: (u) => { revokedUrl = u; },
+      },
+    };
+
+    const webExport = createExportService({ webDom: fakeDom });
+    const csvRes = await webExport.exportGroupCsv({
+      group: { id: 'g1', name: 'Goa Trip', currency: 'INR' },
+      members: [{ id: 'm1', displayName: 'Alice' }],
+      expenses: [{ id: 'e1', description: 'Dinner', amountPaise: 10000, paidByMemberId: 'm1', expenseDate: '2026-12-03', splits: { m1: 10000 } }],
+      reportType: 'expenses',
+    });
+    assert.strictEqual(clicked, 1);
+    assert.strictEqual(removed >= 1, true);
+    assert.strictEqual(revokedUrl, 'blob:letsplit-test-1');
+    assert.ok(appendedNode && appendedNode.download && appendedNode.download.endsWith('.csv'));
+    assert.strictEqual(csvRes.downloaded, true);
+
+    // Revoke still runs if click throws
+    revokedUrl = null;
+    fakeAnchor.click = () => { throw new Error('blocked'); };
+    await assert.rejects(
+      () => createExportService({ webDom: fakeDom }).exportGroupJsonBackup({ group: { id: 'g1', name: 'Goa' } }),
+      /blocked/
+    );
+    assert.strictEqual(revokedUrl, 'blob:letsplit-test-1');
+  });
+
   console.log('\nAll sync, conflict, settlement, and export tests passed!');
 }
 

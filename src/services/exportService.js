@@ -52,8 +52,84 @@ function formatFileTimestamp(nowMs) {
   return new Date(nowMs).toISOString().replace(/[:.]/g, '-');
 }
 
+function resolveBrowserDom(explicitDom) {
+  if (
+    explicitDom &&
+    explicitDom.documentObj &&
+    explicitDom.BlobCtor &&
+    explicitDom.urlApi
+  ) {
+    return explicitDom;
+  }
+  if (
+    typeof document !== 'undefined' &&
+    typeof document.createElement === 'function' &&
+    typeof Blob === 'function' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    return {
+      documentObj: document,
+      BlobCtor: Blob,
+      urlApi: URL,
+    };
+  }
+  return null;
+}
+
 /**
- * Create an Export service with injectable FileSystem, Sharing, and clock dependencies.
+ * Trigger a browser Blob file download with safe DOM and object URL cleanup.
+ * @param {object} options
+ * @returns {{ fileUri: string, fileName: string, shared: false, downloaded: true }}
+ */
+function triggerBrowserFileDownload({ fileName, content, mimeType, dom } = {}) {
+  const resolvedDom = resolveBrowserDom(dom);
+  if (!resolvedDom || !resolvedDom.documentObj || !resolvedDom.urlApi || !resolvedDom.BlobCtor) {
+    throw new Error('Browser file download APIs are unavailable');
+  }
+
+  const { documentObj, BlobCtor, urlApi } = resolvedDom;
+  const blob = new BlobCtor([content], { type: mimeType || 'text/plain;charset=utf-8' });
+  const objectUrl = urlApi.createObjectURL(blob);
+  const anchor = documentObj.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = fileName;
+  if (anchor.style) {
+    anchor.style.display = 'none';
+  }
+
+  if (documentObj.body && typeof documentObj.body.appendChild === 'function') {
+    documentObj.body.appendChild(anchor);
+  }
+
+  try {
+    if (typeof anchor.click === 'function') {
+      anchor.click();
+    }
+    return {
+      fileUri: objectUrl,
+      fileName,
+      shared: false,
+      downloaded: true,
+    };
+  } finally {
+    try {
+      if (typeof anchor.remove === 'function') {
+        anchor.remove();
+      } else if (documentObj.body && typeof documentObj.body.removeChild === 'function') {
+        documentObj.body.removeChild(anchor);
+      }
+    } catch (_err) {
+      // Ignore DOM cleanup errors after download attempt.
+    }
+    if (typeof urlApi.revokeObjectURL === 'function') {
+      urlApi.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
+/**
+ * Create an Export service with injectable FileSystem, Sharing, Web DOM, and clock dependencies.
  * @param {object} [deps]
  */
 function createExportService(deps = {}) {
@@ -95,6 +171,21 @@ function createExportService(deps = {}) {
     fileSystem: overrideFileSystem,
     sharing: overrideSharing,
   }) {
+    const hasNativeOverrides = Boolean(
+      overrideFileSystem || deps.fileSystem || overrideSharing || deps.sharing
+    );
+    if (!hasNativeOverrides) {
+      const webDom = resolveBrowserDom(deps.webDom);
+      if (webDom) {
+        return triggerBrowserFileDownload({
+          fileName,
+          content,
+          mimeType,
+          dom: webDom,
+        });
+      }
+    }
+
     const fileSystem = resolveFileSystem(overrideFileSystem);
     const baseDir = fileSystem.cacheDirectory || fileSystem.documentDirectory;
     if (typeof baseDir !== 'string' || baseDir.length === 0) {
@@ -299,6 +390,7 @@ const defaultExportService = createExportService();
 
 module.exports = {
   createExportService,
+  triggerBrowserFileDownload,
   exportGroupCsv: defaultExportService.exportGroupCsv,
   exportGroupJsonBackup: defaultExportService.exportGroupJsonBackup,
 };

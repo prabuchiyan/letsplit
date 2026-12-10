@@ -357,3 +357,65 @@ runTest('platformHelpers subscribeHardwareBack and getShellWebContainerStyle han
   const webStyle = getShellWebContainerStyle('web');
   assert.ok(webStyle && webStyle.maxWidth >= 600 && webStyle.alignSelf === 'center');
 });
+
+async function runAsyncTest(name, fn) {
+  try {
+    await fn();
+    console.log(`PASS: ${name}`);
+  } catch (err) {
+    console.error(`FAIL: ${name}`);
+    throw err;
+  }
+}
+
+(async () => {
+  await runAsyncTest('shareInviteMessage uses navigator.share, clipboard fallback on web, Share.share on native, and GroupMembersScreen wires it', async () => {
+    const { shareInviteMessage } = require('../src/utils/platformHelpers');
+
+    let copiedText = '';
+    const clipboardOutcome = await shareInviteMessage({
+      code: 'ABCD1234',
+      message: 'Join "Goa" using code: ABCD1234',
+      Platform: { OS: 'web' },
+      Share: { share: async () => { throw new Error('unsupported'); } },
+      navigatorObj: {
+        clipboard: { writeText: async (text) => { copiedText = text; } },
+      },
+    });
+    assert.strictEqual(clipboardOutcome, 'copied');
+    assert.strictEqual(copiedText, 'ABCD1234');
+
+    let webSharedPayload = null;
+    const webShareOutcome = await shareInviteMessage({
+      code: 'ABCD1234',
+      message: 'Join "Goa" using code: ABCD1234',
+      Platform: { OS: 'web' },
+      Share: {},
+      navigatorObj: {
+        share: async (payload) => { webSharedPayload = payload; },
+      },
+    });
+    assert.strictEqual(webShareOutcome, 'shared');
+    assert.strictEqual(webSharedPayload.text, 'Join "Goa" using code: ABCD1234');
+
+    let nativeShared = false;
+    const nativeOutcome = await shareInviteMessage({
+      code: 'ABCD1234',
+      message: 'Join "Goa" using code: ABCD1234',
+      Platform: { OS: 'android' },
+      Share: { share: async () => { nativeShared = true; } },
+      navigatorObj: undefined,
+    });
+    assert.strictEqual(nativeOutcome, 'shared');
+    assert.strictEqual(nativeShared, true);
+
+    const membersSrc = fs.readFileSync(
+      path.resolve(__dirname, '..', 'src/screens/groups/GroupMembersScreen.js'),
+      'utf8'
+    );
+    assert.ok(membersSrc.includes('shareInviteMessage'), 'GroupMembersScreen must wire shareInviteMessage');
+  });
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

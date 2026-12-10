@@ -5,6 +5,7 @@ const {
   TextInput,
   Pressable,
   Share,
+  Platform,
   ActivityIndicator,
   StyleSheet,
 } = require('react-native');
@@ -30,6 +31,7 @@ const {
 const { cacheRepository } = require('../../database/cacheRepository');
 const { removeGroup, setGroupMembers } = require('../../redux/slices/groupsSlice');
 const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
+const { shareInviteMessage } = require('../../utils/platformHelpers');
 const {
   findMemberForUid,
   isGroupAdminForUid,
@@ -242,9 +244,15 @@ function GroupMembersScreen({ navigation, route }) {
   const handleShareInvite = React.useCallback(async () => {
     if (!generatedInvite?.rawCode || !group) return;
     try {
-      await Share.share({
+      const outcome = await shareInviteMessage({
+        code: generatedInvite.rawCode,
         message: `Join "${group.name}" on LetSplit using invite code: ${generatedInvite.rawCode}`,
+        Platform,
+        Share,
       });
+      if (outcome === 'copied') {
+        setInfoMsg(`Copied invite code ${generatedInvite.rawCode} to clipboard.`);
+      }
     } catch (_err) {
       // User dismissed share sheet.
     }
