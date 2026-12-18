@@ -167,7 +167,7 @@ function ExpenseDetailScreen({ navigation, route }) {
     return (
       <ScreenShell title="Expense Detail" subtitle={group?.name || ''}>
         <EmptyState
-          icon="receipt-text-outline"
+          icon="receipt"
           title="Expense not found"
           description="This expense may have been deleted."
           actionLabel="Go Back"

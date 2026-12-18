@@ -433,7 +433,7 @@ function DashboardScreen({ navigation, setActiveTab }) {
 
       {recentExpenses.length === 0 ? (
         <EmptyState
-          icon="receipt-text-outline"
+          icon="receipt"
           title="No expenses recorded yet"
           description={
             activeGroups.length > 0

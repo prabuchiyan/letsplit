@@ -19,7 +19,7 @@ const {
 const { buildMembersById } = require('../shared/groupHelpers');
 
 const EXPORT_OPTIONS = [
-  { key: 'expenses', label: 'Expenses CSV', icon: 'receipt-text-outline' },
+  { key: 'expenses', label: 'Expenses CSV', icon: 'receipt' },
   { key: 'shares', label: 'Expense Shares CSV', icon: 'account-cash-outline' },
   { key: 'settlements', label: 'Settlements CSV', icon: 'handshake-outline' },
   { key: 'balances', label: 'Balances CSV', icon: 'scale-balance' },

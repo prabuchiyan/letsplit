@@ -25,6 +25,7 @@ const {
   createSyncService,
   flushOfflineQueue,
   startGroupDeltaSync,
+  detachGroupSyncListeners,
 } = require('../src/services/syncService');
 const {
   createExportService,
@@ -2443,6 +2444,229 @@ async function main() {
     );
     assert.strictEqual(revokedUrl, 'blob:letsplit-test-1');
     assert.strictEqual(scheduledRevokes.length, 0);
+  });
+
+  await runTest('startGroupDeltaSync defers subcollection listeners during hasPendingWrites, protects local new groups from stale/fromCache overwrites, recovers from listener errors, and detaches cleanly', async () => {
+    const db = createInMemorySqliteDb();
+    initDatabase(db);
+    const cache = cacheRepository(db);
+    const { upsertGroup, setGroupMembers } = require('../src/redux/slices/groupsSlice');
+    const { Timestamp } = require('./test_sync_and_conflicts.js').__unused || {
+      Timestamp: {
+        fromDate(date) {
+          return {
+            seconds: Math.floor(date.getTime() / 1000),
+            nanoseconds: (date.getTime() % 1000) * 1e6,
+            toMillis: () => date.getTime(),
+            toDate: () => new Date(date.getTime()),
+          };
+        },
+      },
+    };
+
+    const listenersByPath = new Map();
+    const unsubscribedPaths = [];
+
+    function makeDocSnap(id, path, data, metadata = { hasPendingWrites: false, fromCache: false }) {
+      return {
+        id,
+        ref: { path, segments: path.split('/') },
+        metadata,
+        exists: () => true,
+        data: () => ({ ...data }),
+      };
+    }
+
+    const harnessFirestore = {
+      db: { __mock: true },
+      Timestamp,
+      collection(_db, ...segments) {
+        return { path: segments.join('/'), segments };
+      },
+      where(field, op, value) {
+        return { type: 'where', field, op, value };
+      },
+      query(colRef, ...constraints) {
+        return { colRef, constraints };
+      },
+      onSnapshot(target, onNext, onError) {
+        const colRef = target.colRef || target;
+        const entry = { path: colRef.path, onNext, onError, active: true };
+        if (!listenersByPath.has(colRef.path)) listenersByPath.set(colRef.path, []);
+        listenersByPath.get(colRef.path).push(entry);
+        // Emit empty initial snapshot immediately for subcollections so initial attach behaves like Firestore cache/stream
+        if (colRef.path !== 'groups') {
+          onNext({ docs: [], metadata: { hasPendingWrites: false, fromCache: false } });
+        }
+        return () => {
+          entry.active = false;
+          unsubscribedPaths.push(colRef.path);
+        };
+      },
+    };
+
+    const reduxStore = createAppStore();
+    const unsub = startGroupDeltaSync({
+      uid: 'uid_alice',
+      dbClient: db,
+      dispatch: reduxStore.dispatch,
+      firestoreClient: harnessFirestore,
+    });
+
+    const groupsListener = listenersByPath.get('groups')[0];
+
+    // 1. Emit latency-compensated pending write for newly created group grp_pending
+    const pendingGroupData = {
+      id: 'grp_pending',
+      name: 'Test Group Pending',
+      currency: 'INR',
+      status: 'ACTIVE',
+      memberUserIds: ['uid_alice'],
+      adminUserIds: ['uid_alice'],
+      removedMemberIds: [],
+      createdAt: '2026-12-05T11:23:00Z',
+      updatedAt: '2026-12-05T11:23:00Z',
+    };
+    groupsListener.onNext({
+      docs: [
+        makeDocSnap('grp_pending', 'groups/grp_pending', pendingGroupData, {
+          hasPendingWrites: true,
+          fromCache: true,
+        }),
+      ],
+      metadata: { hasPendingWrites: true, fromCache: true },
+    });
+
+    assert.strictEqual(
+      reduxStore.getState().groups.items.some((g) => g.id === 'grp_pending'),
+      true,
+      'Group with pending write should still be visible in Redux'
+    );
+    assert.strictEqual(
+      listenersByPath.has('groups/grp_pending/members'),
+      false,
+      'Must NOT attach subcollection listeners while group doc hasPendingWrites is true'
+    );
+    assert.strictEqual(
+      listenersByPath.has('groups/grp_pending/expenses'),
+      false,
+      'Must NOT attach expenses listener while group doc hasPendingWrites is true'
+    );
+
+    // 2. Server confirms grp_pending (hasPendingWrites: false) -> subcollection listeners attach!
+    groupsListener.onNext({
+      docs: [
+        makeDocSnap('grp_pending', 'groups/grp_pending', pendingGroupData, {
+          hasPendingWrites: false,
+          fromCache: false,
+        }),
+      ],
+      metadata: { hasPendingWrites: false, fromCache: false },
+    });
+    assert.strictEqual(listenersByPath.has('groups/grp_pending/members'), true);
+    assert.strictEqual(listenersByPath.has('groups/grp_pending/expenses'), true);
+    assert.strictEqual(listenersByPath.has('groups/grp_pending/settlements'), true);
+
+    // 3. Simulate CreateGroupScreen writing grp_local_new to Redux & SQLite before query sees it
+    const localNewGroup = {
+      id: 'grp_local_new',
+      name: 'Brand New Group',
+      currency: 'INR',
+      status: 'ACTIVE',
+      memberUserIds: ['uid_alice'],
+      adminUserIds: ['uid_alice'],
+      removedMemberIds: [],
+      createdAt: '2026-12-05T11:29:00Z',
+      updatedAt: '2026-12-05T11:29:00Z',
+    };
+    cache.upsertGroups([localNewGroup]);
+    reduxStore.dispatch(upsertGroup(localNewGroup));
+    reduxStore.dispatch(
+      setGroupMembers({
+        groupId: 'grp_local_new',
+        members: [{ id: 'uid_alice', groupId: 'grp_local_new', userId: 'uid_alice', role: 'ADMIN', status: 'ACTIVE' }],
+      })
+    );
+
+    // Empty fromCache snapshot must NOT wipe grp_pending or grp_local_new!
+    groupsListener.onNext({
+      docs: [],
+      metadata: { hasPendingWrites: false, fromCache: true },
+    });
+    assert.deepStrictEqual(
+      reduxStore.getState().groups.items.map((g) => g.id).sort(),
+      ['grp_local_new', 'grp_pending']
+    );
+
+    // Server snapshot containing only grp_pending (before query reflects grp_local_new) must NOT wipe grp_local_new!
+    groupsListener.onNext({
+      docs: [
+        makeDocSnap('grp_pending', 'groups/grp_pending', pendingGroupData, {
+          hasPendingWrites: false,
+          fromCache: false,
+        }),
+      ],
+      metadata: { hasPendingWrites: false, fromCache: false },
+    });
+    assert.strictEqual(
+      reduxStore.getState().groups.items.some((g) => g.id === 'grp_local_new'),
+      true,
+      'Unconfirmed newly created local group must not be wiped by stale groupsQuery snapshot'
+    );
+
+    // 4. Listener error triggers ERROR, and clean snapshot recovery clears back to IDLE + null lastError
+    const expListener = listenersByPath.get('groups/grp_pending/expenses')[0];
+    expListener.onError(new Error('Missing or insufficient permissions.'));
+    assert.strictEqual(reduxStore.getState().sync.status, 'ERROR');
+    assert.strictEqual(reduxStore.getState().sync.lastError, 'Missing or insufficient permissions.');
+
+    expListener.onNext({ docs: [], metadata: { hasPendingWrites: false, fromCache: false } });
+    assert.strictEqual(reduxStore.getState().sync.status, 'IDLE');
+    assert.strictEqual(reduxStore.getState().sync.lastError, null);
+
+    // 5. detachGroupSyncListeners immediately unsubscribes grp_pending subcollection listeners before deleteDoc,
+    // and its returned restore callback re-attaches them if delete/leave fails!
+    assert.strictEqual(typeof detachGroupSyncListeners, 'function');
+    const restoreDetached = detachGroupSyncListeners('grp_pending');
+    const pendingSubs = [
+      ...listenersByPath.get('groups/grp_pending/members'),
+      ...listenersByPath.get('groups/grp_pending/expenses'),
+      ...listenersByPath.get('groups/grp_pending/settlements'),
+    ];
+    assert.strictEqual(pendingSubs.every((entry) => entry.active === false), true);
+    assert.strictEqual(typeof restoreDetached, 'function');
+    restoreDetached();
+    assert.strictEqual(listenersByPath.get('groups/grp_pending/members').slice(-1)[0].active, true);
+    assert.strictEqual(listenersByPath.get('groups/grp_pending/expenses').slice(-1)[0].active, true);
+    assert.strictEqual(listenersByPath.get('groups/grp_pending/settlements').slice(-1)[0].active, true);
+
+    unsub();
+
+    // Verify supportsListenOptions passes { includeMetadataChanges: true } on groupsQuery
+    let observedListenOptions = null;
+    const optionsMockFs = {
+      db: { __mock: true },
+      supportsListenOptions: true,
+      collection: harnessFirestore.collection,
+      where: harnessFirestore.where,
+      query: harnessFirestore.query,
+      onSnapshot(target, maybeOptions, onNext, _onError) {
+        const colRef = target.colRef || target;
+        if (colRef.path === 'groups') {
+          observedListenOptions = maybeOptions;
+          onNext({ docs: [], metadata: { hasPendingWrites: false, fromCache: false } });
+        }
+        return () => {};
+      },
+    };
+    const unsubOpts = startGroupDeltaSync({
+      uid: 'uid_alice',
+      dbClient: db,
+      dispatch: reduxStore.dispatch,
+      firestoreClient: optionsMockFs,
+    });
+    assert.deepStrictEqual(observedListenOptions, { includeMetadataChanges: true });
+    unsubOpts();
   });
 
   console.log('\nAll sync, conflict, settlement, and export tests passed!');

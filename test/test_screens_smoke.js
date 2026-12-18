@@ -415,6 +415,93 @@ async function runAsyncTest(name, fn) {
     );
     assert.ok(membersSrc.includes('shareInviteMessage'), 'GroupMembersScreen must wire shareInviteMessage');
   });
+
+  runTest('All MaterialCommunityIcons icon names across src resolve cleanly in vector-icons glyphmap', () => {
+    const root = path.resolve(__dirname, '..');
+    const glyphMap = require('@expo/vector-icons/build/vendor/react-native-vector-icons/glyphmaps/MaterialCommunityIcons.json');
+
+    function walkJs(dir) {
+      const files = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) files.push(...walkJs(full));
+        else if (entry.isFile() && full.endsWith('.js')) files.push(full);
+      }
+      return files;
+    }
+
+    const missing = [];
+    for (const file of walkJs(path.join(root, 'src'))) {
+      const content = fs.readFileSync(file, 'utf8');
+      for (const match of content.matchAll(/<MaterialCommunityIcons\b[\s\S]{0,260}?\bname=(?:\{([^}]+)\}|["']([a-z0-9-]+)["'])/g)) {
+        const expr = match[1];
+        const lit = match[2];
+        if (lit && !(lit in glyphMap)) {
+          missing.push(`${path.relative(root, file)}: ${lit}`);
+        } else if (expr) {
+          for (const strMatch of expr.matchAll(/["']([a-z0-9-]+)["']/g)) {
+            if (!(strMatch[1] in glyphMap)) {
+              missing.push(`${path.relative(root, file)}: ${strMatch[1]}`);
+            }
+          }
+        }
+      }
+      for (const match of content.matchAll(/<EmptyState\b[\s\S]{0,260}?\bicon=(?:\{([^}]+)\}|["']([a-z0-9-]+)["'])/g)) {
+        const expr = match[1];
+        const lit = match[2];
+        if (lit && !(lit in glyphMap)) {
+          missing.push(`${path.relative(root, file)}: ${lit}`);
+        } else if (expr) {
+          for (const strMatch of expr.matchAll(/["']([a-z0-9-]+)["']/g)) {
+            if (!(strMatch[1] in glyphMap)) {
+              missing.push(`${path.relative(root, file)}: ${strMatch[1]}`);
+            }
+          }
+        }
+      }
+      for (const match of content.matchAll(/\b(?:icon|activeIcon)\s*:\s*["']([a-z0-9-]+)["']/g)) {
+        if (!(match[1] in glyphMap)) missing.push(`${path.relative(root, file)}: ${match[1]}`);
+      }
+    }
+
+    assert.deepStrictEqual(missing, [], `Invalid MaterialCommunityIcons glyph names: ${missing.join(', ')}`);
+  });
+
+  runTest('CreateGroup, GroupDetail, GroupMembers, and GroupSettings handle group creation cache, settings fallback, delete/leave detach, and expense CTA label', () => {
+    const root = path.resolve(__dirname, '..');
+    const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+
+    const createSrc = read('src/screens/groups/CreateGroupScreen.js');
+    assert.ok(createSrc.includes('cacheRepository'), 'CreateGroupScreen must import cacheRepository');
+    assert.ok(createSrc.includes('upsertGroups'), 'CreateGroupScreen must cache newly created group to SQLite');
+    assert.ok(createSrc.includes('upsertMembers'), 'CreateGroupScreen must cache admin member to SQLite');
+
+    const settingsSrc = read('src/screens/groups/GroupSettingsScreen.js');
+    assert.ok(
+      settingsSrc.includes('detachGroupSyncListeners'),
+      'GroupSettingsScreen must detach active group sync listeners before deleting a group'
+    );
+    assert.ok(
+      settingsSrc.includes('isLeavingGroup'),
+      'GroupSettingsScreen must guard delete transition against Group unavailable flash'
+    );
+    assert.ok(
+      settingsSrc.includes('Back to Groups') && settingsSrc.includes('<EmptyState'),
+      'GroupSettingsScreen must render EmptyState with Back to Groups recovery CTA when group is unavailable'
+    );
+
+    const membersUiSrc = read('src/screens/groups/GroupMembersScreen.js');
+    assert.ok(
+      membersUiSrc.includes('detachGroupSyncListeners'),
+      'GroupMembersScreen must detach active group sync listeners before leaving a group'
+    );
+
+    const detailSrc = read('src/screens/groups/GroupDetailScreen.js');
+    assert.ok(
+      !/name=["']plus["'][\s\S]{0,220}\+\s*Expense/.test(detailSrc),
+      'GroupDetailScreen add-expense button must not duplicate the + icon with "+ Expense" text'
+    );
+  });
 })().catch((err) => {
   console.error(err);
   process.exit(1);

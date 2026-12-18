@@ -347,7 +347,7 @@ function GroupDetailScreen({ navigation, route }) {
               fontSize: typography.body.fontSize,
             }}
           >
-            + Expense
+            Expense
           </Text>
         </Pressable>
       </View>
@@ -387,7 +387,7 @@ function GroupDetailScreen({ navigation, route }) {
 
       {pagedExpenses.length === 0 ? (
         <EmptyState
-          icon="receipt-text-outline"
+          icon="receipt"
           title={selectedCategory === 'All' ? 'No expenses yet' : `No ${selectedCategory} expenses`}
           description={
             isArchived

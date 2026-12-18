@@ -10,7 +10,12 @@ const {
   findExpenseRemovedMemberRefs,
   buildValidatedExpenseBase,
 } = require('./expenseService');
-const { setGroups, removeGroup, setGroupMembers } = require('../redux/slices/groupsSlice');
+const {
+  setGroups,
+  upsertGroup,
+  removeGroup,
+  setGroupMembers,
+} = require('../redux/slices/groupsSlice');
 const { setGroupExpenses, setGroupSettlements } = require('../redux/slices/ledgerSlice');
 const { setSyncStatus } = require('../redux/slices/syncSlice');
 
@@ -140,6 +145,59 @@ function safeCallUnsubscribe(fn) {
   if (typeof fn === 'function') {
     fn();
   }
+}
+
+const activeGroupDetachCallbacks = new Map();
+
+function registerGroupDetachHandler(groupId, fn) {
+  if (typeof groupId !== 'string' || !groupId || typeof fn !== 'function') {
+    return () => {};
+  }
+  let callbacks = activeGroupDetachCallbacks.get(groupId);
+  if (!callbacks) {
+    callbacks = new Set();
+    activeGroupDetachCallbacks.set(groupId, callbacks);
+  }
+  callbacks.add(fn);
+  return () => {
+    const existing = activeGroupDetachCallbacks.get(groupId);
+    if (!existing) return;
+    existing.delete(fn);
+    if (existing.size === 0) {
+      activeGroupDetachCallbacks.delete(groupId);
+    }
+  };
+}
+
+/**
+ * Unsubscribe any active subcollection listeners for a group (e.g. before delete or leave)
+ * so deleting the parent group doc does not race into subcollection PERMISSION_DENIED errors.
+ * @param {string} groupId
+ */
+function detachGroupSyncListeners(groupId) {
+  if (typeof groupId !== 'string' || !groupId) return () => {};
+  const callbacks = activeGroupDetachCallbacks.get(groupId);
+  if (!callbacks) return () => {};
+  const restoreFns = [];
+  for (const fn of Array.from(callbacks)) {
+    try {
+      const restore = fn();
+      if (typeof restore === 'function') {
+        restoreFns.push(restore);
+      }
+    } catch (_err) {
+      // Ignore unsubscribe cleanup failures during leave/delete transitions.
+    }
+  }
+  return function restoreDetachedListeners() {
+    for (const restore of restoreFns) {
+      try {
+        restore();
+      } catch (_err) {
+        // Ignore rollback errors if sync service already unsubscribed.
+      }
+    }
+  };
 }
 
 /**
@@ -382,6 +440,11 @@ function createSyncService(deps = {}) {
 
     let isUnsubscribed = false;
     const groupSubscriptions = new Map();
+    const activeErrorListeners = new Set();
+    const cachedGroupsAtStart = cacheRepo.getGroups();
+    const serverSeenGroupIds = new Set(
+      cachedGroupsAtStart.map((g) => g && g.id).filter(Boolean)
+    );
 
     function buildUpdatedAtCursor(isoCursor) {
       if (fb.Timestamp && typeof fb.Timestamp.fromDate === 'function') {
@@ -393,34 +456,78 @@ function createSyncService(deps = {}) {
       return isoCursor;
     }
 
-    function handleListenerError(err) {
+    function markListenerHealthy(listenerKey, { touchLastSyncedAt = false } = {}) {
       if (isUnsubscribed) return;
-      const message = err instanceof Error ? err.message : String(err);
-      dispatchQueueCounts(dispatch, queueRepo, {
-        status: 'ERROR',
-        lastError: message,
-      });
-      if (typeof onError === 'function') {
-        onError(err);
+      const hadError = activeErrorListeners.delete(listenerKey);
+      if (typeof dispatch !== 'function') return;
+      const counts = queueRepo.hasUnsyncedItems();
+      const extra = {};
+      if (touchLastSyncedAt) {
+        extra.lastSyncedAt = getNowIso();
       }
+      if (hadError && activeErrorListeners.size === 0 && Number(counts.failedCount || 0) === 0) {
+        extra.status = 'IDLE';
+        extra.lastError = null;
+      }
+      dispatchQueueCounts(dispatch, queueRepo, extra);
+    }
+
+    function makeListenerErrorHandler(listenerKey) {
+      return (err) => {
+        if (isUnsubscribed) return;
+        activeErrorListeners.add(listenerKey);
+        const message = err instanceof Error ? err.message : String(err);
+        dispatchQueueCounts(dispatch, queueRepo, {
+          status: 'ERROR',
+          lastError: message,
+        });
+        if (typeof onError === 'function') {
+          onError(err);
+        }
+      };
     }
 
     function cleanupGroupSubscription(groupId) {
       const sub = groupSubscriptions.get(groupId);
-      if (!sub) return;
-      safeCallUnsubscribe(sub.unsubMembers);
-      safeCallUnsubscribe(sub.unsubExpenses);
-      safeCallUnsubscribe(sub.unsubSettlements);
-      groupSubscriptions.delete(groupId);
+      if (sub) {
+        safeCallUnsubscribe(sub.unregisterDetach);
+        safeCallUnsubscribe(sub.unsubMembers);
+        safeCallUnsubscribe(sub.unsubExpenses);
+        safeCallUnsubscribe(sub.unsubSettlements);
+        groupSubscriptions.delete(groupId);
+      }
+      const deletedMembersErr = activeErrorListeners.delete(`members:${groupId}`);
+      const deletedExpensesErr = activeErrorListeners.delete(`expenses:${groupId}`);
+      const deletedSettlementsErr = activeErrorListeners.delete(`settlements:${groupId}`);
+      const removedErrors = deletedMembersErr || deletedExpensesErr || deletedSettlementsErr;
+      if (removedErrors && activeErrorListeners.size === 0 && typeof dispatch === 'function') {
+        const counts = queueRepo.hasUnsyncedItems();
+        if (Number(counts.failedCount || 0) === 0) {
+          dispatchQueueCounts(dispatch, queueRepo, {
+            status: 'IDLE',
+            lastError: null,
+          });
+        }
+      }
     }
 
     function subscribeToGroup(groupId) {
+      if (isUnsubscribed || groupSubscriptions.has(groupId)) return;
       const meta = cacheRepo.getSyncMeta(groupId);
       const sub = {
         unsubMembers: null,
         unsubExpenses: null,
         unsubSettlements: null,
+        unregisterDetach: null,
       };
+      sub.unregisterDetach = registerGroupDetachHandler(groupId, () => {
+        cleanupGroupSubscription(groupId);
+        return () => {
+          if (!isUnsubscribed && !groupSubscriptions.has(groupId)) {
+            subscribeToGroup(groupId);
+          }
+        };
+      });
       groupSubscriptions.set(groupId, sub);
 
       const membersCol = fb.collection(fb.db, 'groups', groupId, 'members');
@@ -450,8 +557,9 @@ function createSyncService(deps = {}) {
               })
             );
           }
+          markListenerHealthy(`members:${groupId}`);
         },
-        handleListenerError
+        makeListenerErrorHandler(`members:${groupId}`)
       );
 
       if (isUnsubscribed || !groupSubscriptions.has(groupId)) return;
@@ -488,12 +596,10 @@ function createSyncService(deps = {}) {
                 expenses: cacheRepo.getAllActiveExpenses(groupId),
               })
             );
-            dispatchQueueCounts(dispatch, queueRepo, {
-              lastSyncedAt: getNowIso(),
-            });
           }
+          markListenerHealthy(`expenses:${groupId}`, { touchLastSyncedAt: true });
         },
-        handleListenerError
+        makeListenerErrorHandler(`expenses:${groupId}`)
       );
 
       if (isUnsubscribed || !groupSubscriptions.has(groupId)) return;
@@ -532,20 +638,17 @@ function createSyncService(deps = {}) {
                 settlements: cacheRepo.getAllActiveSettlements(groupId),
               })
             );
-            dispatchQueueCounts(dispatch, queueRepo, {
-              lastSyncedAt: getNowIso(),
-            });
           }
+          markListenerHealthy(`settlements:${groupId}`, { touchLastSyncedAt: true });
         },
-        handleListenerError
+        makeListenerErrorHandler(`settlements:${groupId}`)
       );
     }
 
     // Hydrate cached offline data into Redux immediately before first snapshot resolves
     if (typeof dispatch === 'function') {
-      const cachedGroups = cacheRepo.getGroups();
-      dispatch(setGroups(cachedGroups));
-      for (const grp of cachedGroups) {
+      dispatch(setGroups(cachedGroupsAtStart));
+      for (const grp of cachedGroupsAtStart) {
         dispatch(setGroupMembers({ groupId: grp.id, members: cacheRepo.getGroupMembers(grp.id) }));
         dispatch(
           setGroupExpenses({ groupId: grp.id, expenses: cacheRepo.getAllActiveExpenses(grp.id) })
@@ -565,59 +668,109 @@ function createSyncService(deps = {}) {
       fb.where('memberUserIds', 'array-contains', targetUid)
     );
 
-    const unsubGroups = fb.onSnapshot(
-      groupsQuery,
-      (groupSnap) => {
+    const handleGroupsSnapshot = (groupSnap) => {
         if (isUnsubscribed) return;
-        const groups = (groupSnap.docs || []).map(normalizeGroupDoc).sort((a, b) => {
-          const ua = a.updatedAt || '';
-          const ub = b.updatedAt || '';
-          if (ua !== ub) return ub < ua ? -1 : 1;
-          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-        });
+        const rawDocs = groupSnap.docs || [];
+        const isFromCache = Boolean(groupSnap.metadata && groupSnap.metadata.fromCache);
+        const pendingGroupIds = new Set();
+        const groups = rawDocs
+          .map((docSnap) => {
+            const normalized = normalizeGroupDoc(docSnap);
+            if (docSnap && docSnap.metadata && docSnap.metadata.hasPendingWrites) {
+              pendingGroupIds.add(normalized.id);
+            }
+            return normalized;
+          })
+          .sort((a, b) => {
+            const ua = a.updatedAt || '';
+            const ub = b.updatedAt || '';
+            if (ua !== ub) return ub < ua ? -1 : 1;
+            return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+          });
 
         const previousCachedGroups = cacheRepo.getGroups();
 
+        // Ignore empty fromCache snapshots when cached groups already exist locally.
+        if (isFromCache && groups.length === 0 && previousCachedGroups.length > 0) {
+          markListenerHealthy('groups');
+          return;
+        }
+
         if (groups.length > 0) {
           cacheRepo.upsertGroups(groups);
-        }
-
-        if (typeof dispatch === 'function') {
-          dispatch(setGroups(groups));
-        }
-
-        const joinedIds = new Set(groups.map((g) => g.id));
-        const unsyncedItems = queueRepo.getPendingQueueItems({ includeFailed: true });
-
-        for (const cachedGroup of previousCachedGroups) {
-          const staleGroupId = cachedGroup && cachedGroup.id;
-          if (!staleGroupId || joinedIds.has(staleGroupId)) {
-            continue;
-          }
-          cleanupGroupSubscription(staleGroupId);
-          if (unsyncedItems.every((q) => q.groupId !== staleGroupId)) {
-            cacheRepo.removeGroupCache(staleGroupId);
-            if (typeof dispatch === 'function') {
-              dispatch(removeGroup(staleGroupId));
+          if (typeof dispatch === 'function') {
+            for (const grp of groups) {
+              dispatch(upsertGroup(grp));
             }
           }
         }
 
-        for (const existingGroupId of Array.from(groupSubscriptions.keys())) {
-          if (!joinedIds.has(existingGroupId)) {
-            cleanupGroupSubscription(existingGroupId);
+        const joinedIds = new Set(groups.map((g) => g.id));
+        if (!isFromCache) {
+          for (const grp of groups) {
+            if (!pendingGroupIds.has(grp.id)) {
+              serverSeenGroupIds.add(grp.id);
+            }
+          }
+
+          const unsyncedItems = queueRepo.getPendingQueueItems({ includeFailed: true });
+
+          for (const cachedGroup of previousCachedGroups) {
+            const staleGroupId = cachedGroup && cachedGroup.id;
+            if (!staleGroupId || joinedIds.has(staleGroupId)) {
+              continue;
+            }
+            // Only prune groups previously confirmed/hydrated from synced storage; do not drop
+            // brand-new locally created groups while the server groupsQuery catches up.
+            if (!serverSeenGroupIds.has(staleGroupId)) {
+              continue;
+            }
+            serverSeenGroupIds.delete(staleGroupId);
+            cleanupGroupSubscription(staleGroupId);
+            if (unsyncedItems.every((q) => q.groupId !== staleGroupId)) {
+              cacheRepo.removeGroupCache(staleGroupId);
+              if (typeof dispatch === 'function') {
+                dispatch(removeGroup(staleGroupId));
+              }
+            }
+          }
+
+          for (const existingGroupId of Array.from(groupSubscriptions.keys())) {
+            if (!joinedIds.has(existingGroupId)) {
+              cleanupGroupSubscription(existingGroupId);
+            }
           }
         }
 
         for (const grp of groups) {
           if (isUnsubscribed) break;
+          // Defer subcollection listeners until parent group document commits on server
+          // so security rules isGroupMember(groupId) does not reject with permission-denied.
+          if (pendingGroupIds.has(grp.id)) {
+            continue;
+          }
           if (!groupSubscriptions.has(grp.id)) {
             subscribeToGroup(grp.id);
           }
         }
-      },
-      handleListenerError
+
+        markListenerHealthy('groups');
+    };
+
+    const handleGroupsError = makeListenerErrorHandler('groups');
+    const injectedFsClient = firestoreClient || (deps && deps.firestoreClient);
+    const hasCustomOnSnapshot = Boolean(injectedFsClient || (deps && deps.onSnapshot));
+    const supportsListenOptions = Boolean(
+      !hasCustomOnSnapshot || (injectedFsClient && injectedFsClient.supportsListenOptions)
     );
+    const unsubGroups = supportsListenOptions
+      ? fb.onSnapshot(
+          groupsQuery,
+          { includeMetadataChanges: true },
+          handleGroupsSnapshot,
+          handleGroupsError
+        )
+      : fb.onSnapshot(groupsQuery, handleGroupsSnapshot, handleGroupsError);
 
     return function unsubscribe() {
       if (isUnsubscribed) return;
@@ -641,4 +794,5 @@ module.exports = {
   createSyncService,
   flushOfflineQueue: defaultSyncService.flushOfflineQueue,
   startGroupDeltaSync: defaultSyncService.startGroupDeltaSync,
+  detachGroupSyncListeners,
 };

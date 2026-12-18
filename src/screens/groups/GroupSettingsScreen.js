@@ -5,12 +5,14 @@ const { useDispatch, useSelector } = require('react-redux');
 const { useTheme } = require('../../context/ThemeContext');
 const { useNetwork } = require('../../context/NetworkContext');
 const ScreenShell = require('../../components/ScreenShell');
+const EmptyState = require('../../components/EmptyState');
 const ConfirmModal = require('../../components/ConfirmModal');
 const { calculateGroupBalances } = require('../../calculations/balanceEngine');
 const {
   setGroupArchiveStatus,
   deleteGroupAsSoleAdmin,
 } = require('../../services/groupService');
+const { detachGroupSyncListeners } = require('../../services/syncService');
 const { cacheRepository } = require('../../database/cacheRepository');
 const { upsertGroup, removeGroup } = require('../../redux/slices/groupsSlice');
 const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
@@ -38,6 +40,7 @@ function GroupSettingsScreen({ navigation, route }) {
 
   const [confirmMode, setConfirmMode] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
+  const [isLeavingGroup, setIsLeavingGroup] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState(null);
 
   const isAdmin = React.useMemo(
@@ -84,19 +87,26 @@ function GroupSettingsScreen({ navigation, route }) {
         dispatch(upsertGroup({ id: groupId, status: nextStatus }));
         setConfirmMode(null);
       } else if (confirmMode === 'DELETE') {
-        await deleteGroupAsSoleAdmin({
-          groupId,
-          allMembersZeroBalance,
-          actingUid: user?.uid,
-          members,
-          expenses: expenses.filter((e) => e && e.deletedAt == null),
-          settlements: settlements.filter((s) => s && s.deletedAt == null),
-        });
+        const restoreSyncListeners = detachGroupSyncListeners(groupId);
+        try {
+          await deleteGroupAsSoleAdmin({
+            groupId,
+            allMembersZeroBalance,
+            actingUid: user?.uid,
+            members,
+            expenses: expenses.filter((e) => e && e.deletedAt == null),
+            settlements: settlements.filter((s) => s && s.deletedAt == null),
+          });
+        } catch (deleteErr) {
+          restoreSyncListeners();
+          throw deleteErr;
+        }
         cacheRepository().removeGroupCache(groupId, { forceClearQueue: true });
+        setIsLeavingGroup(true);
         setConfirmMode(null);
         setBusy(false);
-        dispatch(removeGroup(groupId));
         navigation.navigate('MainTabs', { tab: 'Groups' });
+        dispatch(removeGroup(groupId));
         return;
       }
     } catch (err) {
@@ -128,9 +138,29 @@ function GroupSettingsScreen({ navigation, route }) {
     reportNetworkFailure,
   ]);
 
+  if (isLeavingGroup) {
+    return (
+      <ScreenShell
+        title="Group Settings"
+        subtitle="Returning to groups..."
+        showBack={false}
+        loading
+        loadingText="Group deleted. Returning to groups..."
+      />
+    );
+  }
+
   if (!group) {
     return (
-      <ScreenShell title="Group Settings" subtitle="Group unavailable" />
+      <ScreenShell title="Group Settings" subtitle="Group unavailable">
+        <EmptyState
+          icon="account-group-outline"
+          title="Group unavailable"
+          description="This group may have been deleted, is still syncing, or you no longer have access."
+          actionLabel="Back to Groups"
+          onAction={() => navigation.navigate('MainTabs', { tab: 'Groups' })}
+        />
+      </ScreenShell>
     );
   }
 

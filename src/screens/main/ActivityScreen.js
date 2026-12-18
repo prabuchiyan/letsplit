@@ -188,7 +188,7 @@ function ActivityScreen({ navigation }) {
                   ]}
                 >
                   <MaterialCommunityIcons
-                    name={isSettlement ? 'handshake-outline' : 'receipt-text-outline'}
+                    name={isSettlement ? 'handshake-outline' : 'receipt'}
                     size={18}
                     color={isSettlement ? colors.success : colors.primary}
                   />

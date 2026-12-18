@@ -13,6 +13,7 @@ const { useTheme } = require('../../context/ThemeContext');
 const { useNetwork } = require('../../context/NetworkContext');
 const ScreenShell = require('../../components/ScreenShell');
 const { createGroup } = require('../../services/groupService');
+const { cacheRepository } = require('../../database/cacheRepository');
 const { upsertGroup, setGroupMembers } = require('../../redux/slices/groupsSlice');
 const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
 const {
@@ -61,11 +62,20 @@ function CreateGroupScreen({ navigation }) {
         creatorDisplayName,
       });
 
-      dispatch(upsertGroup(normalizeGroupForRedux(group)));
+      const normalizedGroup = normalizeGroupForRedux(group);
+      const normalizedAdmin = normalizeMemberForRedux(adminMember);
+      try {
+        const cache = cacheRepository();
+        cache.upsertGroups([normalizedGroup]);
+        cache.upsertMembers(group.id, [normalizedAdmin]);
+      } catch (_err) {
+        // Cache persistence is best-effort if local DB is not yet initialized.
+      }
+      dispatch(upsertGroup(normalizedGroup));
       dispatch(
         setGroupMembers({
           groupId: group.id,
-          members: [normalizeMemberForRedux(adminMember)],
+          members: [normalizedAdmin],
         })
       );
       navigation.replace('GroupDetail', { groupId: group.id });

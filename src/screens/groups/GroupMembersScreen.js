@@ -28,6 +28,7 @@ const {
   listGroupInvites,
   revokeGroupInvite,
 } = require('../../services/inviteService');
+const { detachGroupSyncListeners } = require('../../services/syncService');
 const { cacheRepository } = require('../../database/cacheRepository');
 const { removeGroup, setGroupMembers } = require('../../redux/slices/groupsSlice');
 const { isConnectivityError, formatMutationError } = require('../../utils/networkErrors');
@@ -286,20 +287,26 @@ function GroupMembersScreen({ navigation, route }) {
       } else if (confirmState.type === 'LEAVE') {
         const myId = currentMember?.id || user.uid;
         const net = memberBalances[myId] ?? 0;
-        await leaveGroupVoluntarily({
-          groupId,
-          memberId: myId,
-          uid: user.uid,
-          memberNetBalancePaise: net,
-          members,
-          expenses,
-          settlements,
-        });
+        const restoreSyncListeners = detachGroupSyncListeners(groupId);
+        try {
+          await leaveGroupVoluntarily({
+            groupId,
+            memberId: myId,
+            uid: user.uid,
+            memberNetBalancePaise: net,
+            members,
+            expenses,
+            settlements,
+          });
+        } catch (leaveErr) {
+          restoreSyncListeners();
+          throw leaveErr;
+        }
         cacheRepository().removeGroupCache(groupId, { forceClearQueue: true });
         setConfirmState(null);
         setBusyAction(false);
-        dispatch(removeGroup(groupId));
         navigation.navigate('MainTabs', { tab: 'Groups' });
+        dispatch(removeGroup(groupId));
         return;
       } else if (confirmState.type === 'REVOKE_INVITE') {
         await revokeGroupInvite({
